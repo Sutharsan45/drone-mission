@@ -1,0 +1,126 @@
+// DJI drone specs for surveillance missions.
+// Expanded with detailed operational limits, AI features, and battery behavior.
+// Data compiled from DJI Enterprise product pages & official specs.
+
+export const DJI_DRONES = [
+  {
+    id: "M4T",
+    name: "DJI Matrice 4T",
+    class: "Compact Surveillance",
+    icon: "🛰️",
+    weight: "1219 g",
+    maxFlightTime: "49 min",
+    maxWindResist: "12 m/s",
+    maxTakeoffAlt: "6000 m",
+    sensors: {
+      wide: "1/1.3\" CMOS, 48MP",
+      tele: "1/1.5\" CMOS, 48MP (Medium Tele & Tele)",
+      thermal: "1280 × 1024 @ 30fps (Super Resolution)",
+      laser: "1800 m range @ 20% reflectivity",
+    },
+    aiVision: {
+      summary: "Omnidirectional binocular vision + 3D infrared sensor",
+      features: ["Night Scene Mode (Full-color)", "Smart Tracking", "Obstacle Avoidance (APAS 5.0)", "Precision Landing"],
+    },
+    jammer: "No dedicated anti-jam module. Relies on internal GNSS + O3 Enterprise transmission. (Note: Some enterprise variants may support single-Beidou mode).",
+    enduranceFactors: {
+      batteryLife: "49 min (no wind, no payload)",
+      windImpact: "High wind reduces flight time by ~15-20%",
+      payloadImpact: "Payload reduces flight time proportionally",
+    },
+    tempLimits: {
+      operating: "-10°C to 40°C",
+      batteryOptimal: "15°C to 40°C",
+      highTempFailure: ">45°C — Motor overheat, battery swell risk",
+      lowTempFailure: "<-10°C — Li-ion chemistry stalls, voltage sag",
+    },
+    battery: {
+      type: "Li-ion (Intelligent Flight Battery)",
+      model: "BPX345-6741-14.76",
+      capacity: "6741 mAh / 99.5 Wh",
+      behavior: "Capacity drops ~1% per °C below 15°C. Pre-heat required below 5°C. Above 35°C, discharge rate derates to protect cells. Charging temperature: 5°C to 40°C (low-temp charging not supported).",
+      cycleLife: "200 cycles",
+    },
+    source: "DJI Enterprise — Matrice 4T",
+  },
+  {
+    id: "M3T",
+    name: "DJI Mavic 3T",
+    class: "Portable Thermal",
+    icon: "🔥",
+    weight: "920 g",
+    maxFlightTime: "45 min",
+    maxWindResist: "12 m/s",
+    maxTakeoffAlt: "6000 m",
+    sensors: {
+      wide: "1/2\" CMOS, 48MP",
+      tele: "7× optical, 56× hybrid zoom",
+      thermal: "640 × 512",
+      laser: "Not included",
+    },
+    aiVision: {
+      summary: "Omnidirectional obstacle sensing (fisheye lenses)",
+      features: ["APAS 5.0", "Smart Return-to-Home", "ActiveTrack", "Precision Landing"],
+    },
+    jammer: "No dedicated anti-jam. Optional 4G Cellular Module as backup link. (Note: RTK module can enable single-Beidou mode).",
+    enduranceFactors: {
+      batteryLife: "45 min (no wind)",
+      windImpact: "High wind reduces flight time",
+      payloadImpact: "Payload (e.g., speaker, RTK) reduces flight time",
+    },
+    tempLimits: {
+      operating: "-10°C to 40°C",
+      batteryOptimal: "15°C to 40°C",
+      highTempFailure: ">40°C — Thermal throttling, reduced endurance",
+      lowTempFailure: "<-10°C — Battery cannot sustain discharge",
+    },
+    battery: {
+      type: "Li-ion",
+      model: "Mavic 3 Intelligent Flight Battery",
+      capacity: "5000 mAh (approx)",
+      behavior: "Pre-heat to >20°C recommended in cold. Below 5°C, endurance drops 15–25%. Above 35°C, charging is blocked until cooled. Charging temperature: 5°C to 40°C.",
+      cycleLife: "Standard DJI cycle life",
+    },
+    source: "DJI Enterprise — Mavic 3T",
+  },
+  {
+    id: "M350",
+    name: "DJI Matrice 350 RTK",
+    class: "Heavy-Lift Surveillance",
+    icon: "🚁",
+    weight: "~6.47 kg (with TB65 batteries)",
+    maxFlightTime: "55 min",
+    maxWindResist: "12 m/s",
+    maxTakeoffAlt: "7000 m (with high-altitude propellers)",
+    sensors: {
+      wide: "Depends on payload (Zenmuse H20/H20T/H30T)",
+      tele: "Up to 34× optical (H30 series)",
+      thermal: "Up to 1280 × 1024 (H30T)",
+      laser: "Up to 3000 m (H30 series)",
+    },
+    aiVision: {
+      summary: "6-directional sensing + positioning + obstacle detection. Night-Vision FPV camera.",
+      features: ["Obstacle Avoidance", "Precision Landing", "Smart Tracking", "RTK Positioning (1cm accuracy)"],
+    },
+    jammer: "No built-in anti-jam. Compatible with third-party anti-jam GNSS via E-Port (e.g., Septentrio AIM+). Supports RTK for precise positioning.",
+    enduranceFactors: {
+      batteryLife: "55 min (no wind, no payload)",
+      windImpact: "High wind reduces flight time",
+      payloadImpact: "Dual payloads reduce flight time significantly",
+    },
+    tempLimits: {
+      operating: "IP55 rated. Battery: -20°C to 50°C",
+      batteryOptimal: "15°C to 40°C",
+      highTempFailure: ">50°C — Battery thermal shutdown",
+      lowTempFailure: "<-20°C — Battery heater cannot compensate",
+    },
+    battery: {
+      type: "TB65 Intelligent Flight Battery (Li-ion)",
+      model: "TB65",
+      capacity: "Dual battery system",
+      behavior: "Self-heating below 5°C. Operating range -20°C to 50°C. Cold reduces cycle life and usable capacity. Pre-heat to >15°C for optimal endurance. Charging in -20°C to 5°C triggers auto-heating.",
+      cycleLife: "400 cycles (or 12 months)",
+    },
+    source: "DJI Enterprise — Matrice 350 RTK",
+  },
+];
