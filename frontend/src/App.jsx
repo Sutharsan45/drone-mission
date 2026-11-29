@@ -16,7 +16,7 @@ export default function App() {
         <Route path="/" element={<Overview />} />
         <Route path="/terrain" element={<TerrainPage />} />
         <Route path="/plan" element={<PlanPage />} />
-        <Route path="/planner" element={<MissionPlanner />} />   {/* NEW */}
+        <Route path="/mission-planner" element={<MissionPlanner />} />   {/* NEW */}
         <Route path="/risk" element={<RiskPage />} />
         <Route path="/records" element={<RecordsPage />} />
         <Route path="/trace" element={<TracePage />} />

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, Suspense, lazy } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { MapContainer, TileLayer, Circle, Polyline, Marker, Popup, Rectangle, useMap, useMapEvents } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -7,16 +8,22 @@ import { MISSION_TYPES } from "../data/missionTypes";
 import { CRITICAL_AREAS } from "../data/criticalAreas";
 import { platforms, launchSites } from "../data/jammuData";
 import { DJI_DRONES } from "../data/djiDrones";
-import { suggestWaypoints } from "../utils/waypoints";
-// Keep these three files in the same folder, or adjust the two paths below.
-import { useTerrainData, analyzeTerrain, profileAt, inCoverage, elevationAt, legTerrainBlock, findTerrainBypass } from "../data/terrainData";
+import { useTerrainData, analyzeTerrain, profileAt, elevationAt, legTerrainBlock, findTerrainBypass } from "../data/terrainData";
+import { generateSmartWaypoints, tempAtElevation, snowIcingStatus } from "../utils/smartWaypoints";
+import { buildRouteSuggestions } from "../utils/routeSuggestions";
+import { PLATFORM_CLASSES, EW_MODES, auditWaypointDomains, auditRouteDomains } from "../utils/mountainAudit";
+import DroneCamFeed from "../components/DroneCamFeed";
+
 const MissionTerrain3D = lazy(() => import("../components/Terrain3D").then((m) => ({ default: m.MissionTerrain3D })));
 
 /* ═══════════════════════════════════════════════════════════════════════════
-   DRONE MISSION ASSIST — Mission Planner v3
-   All-in-one planning station: platform, route (sites or custom lat/lng),
-   editable waypoints with AI re-planning, weather, geofence, energy,
-   checklist, simulation, briefing and export.
+   DRONE MISSION ASSIST — Mission Planner
+   • Live In-Flight HUD: Compass, Weather/Icing, Wind, Cloud Clearance, Alt, Lat/Lng
+   • 3 Suggested Routes (Direct, Safest, Best Camera) + clickable map previews
+   • Compare Matrix (3 Routes + All Waypoints): highlighted Restricted Zones,
+     detailed Weather/Wind, plain-English User View + 5 Mountain UAV Domains
+   • Straight-line-first AI waypoints + 4-part operator Why? briefing
+   • 4×–60× simulation playback + 3D Terrain & expandable Drone Cam feed
    ═══════════════════════════════════════════════════════════════════════════ */
 
 delete L.Icon.Default.prototype._getIconUrl;
@@ -26,8 +33,8 @@ L.Icon.Default.mergeOptions({
   shadowUrl: "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png",
 });
 
-const startIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-site" style="--c:#22c55e">S</div>`, iconSize: [22, 22], iconAnchor: [11, 11] });
-const endIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-site" style="--c:#38bdf8">E</div>`, iconSize: [22, 22], iconAnchor: [11, 11] });
+const startIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-hit"><div class="dma-site" style="--c:#22c55e">S</div></div>`, iconSize: [40, 40], iconAnchor: [20, 20] });
+const endIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-hit"><div class="dma-site" style="--c:#38bdf8">E</div></div>`, iconSize: [40, 40], iconAnchor: [20, 20] });
 const droneIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-drone"><span></span><b>✦</b></div>`, iconSize: [36, 36], iconAnchor: [18, 18] });
 const strikeIcon = new L.DivIcon({ className: "dma-dot", html: `<div class="dma-strike"><span></span><b>✕</b></div>`, iconSize: [34, 34], iconAnchor: [17, 17] });
 
@@ -36,7 +43,12 @@ function wpIcon(label, kind) {
   const key = `${label}|${kind}`;
   if (!iconCache.has(key)) {
     const c = kind === "detour" ? "#f59e0b" : kind === "locked" ? "#22c55e" : "#4ade80";
-    iconCache.set(key, new L.DivIcon({ className: "dma-dot", html: `<div class="dma-wp ${kind}" style="--c:${c}">${label}</div>`, iconSize: [24, 24], iconAnchor: [12, 12] }));
+    iconCache.set(key, new L.DivIcon({
+      className: "dma-dot",
+      html: `<div class="dma-hit${kind === "detour" ? " fixed" : ""}"><div class="dma-wp ${kind}" style="--c:${c}">${label}</div></div>`,
+      iconSize: [40, 40],
+      iconAnchor: [20, 20],
+    }));
   }
   return iconCache.get(key);
 }
@@ -44,6 +56,7 @@ function wpIcon(label, kind) {
 const STATUS_COLOR = { good: "#22c55e", warn: "#f59e0b", bad: "#ef4444", near: "#f59e0b", info: "#38bdf8" };
 const READY_COLOR = { GO: "#22c55e", CAUTION: "#f59e0b", "NO-GO": "#ef4444" };
 const ACTIONS = ["Waypoint", "Survey", "Observe", "Hover", "Photo", "Orbit"];
+const SIM_SPEEDS = [4, 8, 15, 25, 40, 60];
 
 const CHECKLIST = [
   "Batteries charged & pre-heated",
@@ -56,11 +69,40 @@ const CHECKLIST = [
   "Crew briefed on emergency procedures",
 ];
 
+const CHECKLIST_NIGHT = [
+  "Night: anti-collision strobe & nav lights ON",
+  "Night: thermal camera calibrated & focused",
+  "Night: landing zone lit / marked",
+  "Night: night-ops permission checked (Digital Sky)",
+];
+const ALL_CHECKS = [...CHECKLIST, ...CHECKLIST_NIGHT];
+
 const SAVE_KEY = "dma.savedMissions.v1";
+const DRAFT_KEY = "dma.planDraft.v1";
+const PLAN_ROUTE = "/plan";
+
+const MAP_LAYERS = {
+  sat: {
+    label: "Satellite",
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    attr: "Imagery © Esri",
+    maxNativeZoom: 19,
+  },
+  street: {
+    label: "Street",
+    url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    attr: "© OpenStreetMap",
+    maxNativeZoom: 19,
+  },
+  topo: {
+    label: "Topo",
+    url: "https://tile.opentopomap.org/{z}/{x}/{y}.png",
+    attr: "© OpenTopoMap",
+    maxNativeZoom: 17,
+  },
+};
 
 /* ── DJI drones as selectable platforms ───────────────────────────────────── */
-// DJI drones carry integrated sensors, so payload is fixed (hidden in the UI).
-// Planning cruise speed is a conservative 12 m/s; DJI firmware altitude cap is 500 m AGL.
 const DJI_CRUISE_MS = 12;
 const DJI_MAX_ALT_AGL = 500;
 function djiToPlatform(d) {
@@ -76,15 +118,56 @@ function djiToPlatform(d) {
     dji: d,
   };
 }
-const DJI_PLATFORMS = DJI_DRONES.map(djiToPlatform);
-const ALL_PLATFORMS = [...platforms, ...DJI_PLATFORMS];
+const DJI_PLATFORMS = (DJI_DRONES || []).map(djiToPlatform);
+const ALL_PLATFORMS = [...(platforms || []), ...DJI_PLATFORMS];
 
-/* ── Geometry ─────────────────────────────────────────────────────────────── */
+/* ── Cameras & Daylight / Solar Helpers ───────────────────────────────────── */
+const CAMERAS = {
+  day: { name: "EO Wide 24mm", fovDeg: 74, pxW: 4000, nightOk: false },
+  zoom: { name: "EO Zoom 70mm", fovDeg: 28, pxW: 4000, nightOk: false },
+  thermal: { name: "LWIR Thermal 640", fovDeg: 45, pxW: 640, nightOk: true },
+};
+
+function footprintM(cam, aglM) {
+  const h = Math.max(10, aglM || 100);
+  return 2 * h * Math.tan(((cam.fovDeg || 60) * Math.PI) / 360);
+}
+function gsdCmOf(cam, aglM) {
+  return (footprintM(cam, aglM) * 100) / Math.max(1, cam.pxW || 4000);
+}
+function altForGsd(cam, targetCm) {
+  const halfTan = Math.tan(((cam.fovDeg || 60) * Math.PI) / 360) || 0.5;
+  const foot = (Math.max(0.5, targetCm) * (cam.pxW || 4000)) / 100;
+  return Math.round(foot / (2 * halfTan));
+}
+
+function solarElevDeg(date, lat = 32.73, lng = 74.86) {
+  const startYear = new Date(date.getFullYear(), 0, 0);
+  const doy = Math.floor((date - startYear) / 86400000);
+  const utcHours = date.getUTCHours() + date.getUTCMinutes() / 60;
+  const decl = 23.44 * Math.sin(((2 * Math.PI) / 365) * (doy - 81));
+  const solarNoon = 12 - lng / 15;
+  const ha = (utcHours - solarNoon) * 15;
+  const latR = (lat * Math.PI) / 180;
+  const decR = (decl * Math.PI) / 180;
+  const haR = (ha * Math.PI) / 180;
+  const sinE = Math.sin(latR) * Math.sin(decR) + Math.cos(latR) * Math.cos(decR) * Math.cos(haR);
+  return (Math.asin(Math.max(-1, Math.min(1, sinE))) * 180) / Math.PI;
+}
+
+/* ── Geometry & Formatting ────────────────────────────────────────────────── */
 const R_EARTH = 6371000;
 const M_PER_DEG = 111320;
 const toRad = (d) => (d * Math.PI) / 180;
 const clamp01 = (t) => Math.max(0, Math.min(1, t));
 const validLL = (p) => p && isFinite(p.lat) && isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
+const fmtKm = (m) => (m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`);
+const fmtMin = (m) => {
+  if (!isFinite(m) || m < 0) return "—";
+  const mm = Math.floor(m);
+  const ss = Math.round((m - mm) * 60);
+  return mm >= 60 ? `${Math.floor(mm / 60)}h ${mm % 60}m` : `${mm}m ${String(ss).padStart(2, "0")}s`;
+};
 
 function haversine(a, b) {
   const dLat = toRad(b.lat - a.lat);
@@ -95,7 +178,6 @@ function haversine(a, b) {
 const toLocal = (c, p) => ({ x: (p.lng - c.lng) * Math.cos(toRad(c.lat)) * M_PER_DEG, y: (p.lat - c.lat) * M_PER_DEG });
 const fromLocal = (c, v) => ({ lat: c.lat + v.y / M_PER_DEG, lng: c.lng + v.x / (Math.cos(toRad(c.lat)) * M_PER_DEG) });
 
-// Closest approach of segment a–b to zone centre z (local metres).
 function segApproach(a, b, z) {
   const A = toLocal(z, a), B = toLocal(z, b);
   const dx = B.x - A.x, dy = B.y - A.y;
@@ -132,7 +214,13 @@ function interpolatePath(path, legs, frac) {
     if (legs[i].cumM >= target) {
       const t = (target - legs[i - 1].cumM) / (legs[i].legM || 1);
       const a = path[i - 1], b = path[i];
-      return { lat: a.lat + (b.lat - a.lat) * t, lng: a.lng + (b.lng - a.lng) * t, alt: Math.round(a.alt + (b.alt - a.alt) * t), leg: i, nextId: b.id };
+      return {
+        lat: a.lat + (b.lat - a.lat) * t,
+        lng: a.lng + (b.lng - a.lng) * t,
+        alt: Math.round(a.alt + (b.alt - a.alt) * t),
+        leg: i,
+        nextId: b.id,
+      };
     }
   }
   const last = path[path.length - 1];
@@ -154,13 +242,7 @@ function geofenceCheck(path, areas) {
   return hits.sort((x, y) => order[x.severity] - order[y.severity]);
 }
 
-/* ═══ AI ROUTE PLANNER ═══════════════════════════════════════════════════════
-   Runs locally in the browser:
-   1. Drops AI-suggested points that fall inside restricted zones (keeps pinned ones, flags them)
-   2. Orders points for the shortest path (nearest-neighbour + 2-opt)
-   3. Inserts detour points around restricted / caution zones the legs would cross
-   4. Assigns altitude and mission actions
-   ═══════════════════════════════════════════════════════════════════════════ */
+/* ═══ AI ROUTE OPTIMIZER ═══════════════════════════════════════════════════ */
 const defaultAction = (missionTypeId) => (missionTypeId === "SURV" ? "Survey" : missionTypeId === "RECON" ? "Observe" : "Waypoint");
 
 function routeLen(start, pts, end) {
@@ -196,11 +278,13 @@ function orderPoints(start, end, pts) {
   return seq.slice(1, -1);
 }
 
-function detourLeg(a, b, zones, altitudeM, depth = 0) {
+const zoneKindLabel = (k) => (k === "red" ? "no-fly zone" : k === "yellow" ? "caution zone" : "sensitive area");
+
+function detourLeg(a, b, zones, altitudeM, depth = 0, note = "") {
   if (depth > 5) return [];
   let best = null;
   for (const z of zones) {
-    if (haversine(z, a) < z.radiusM || haversine(z, b) < z.radiusM) continue; // can't avoid if an endpoint is inside
+    if (haversine(z, a) < z.radiusM || haversine(z, b) < z.radiusM) continue;
     const h = segApproach(a, b, z);
     if (h.dist < z.radiusM * 1.05 && (!best || h.t < best.h.t)) best = { z, h };
   }
@@ -210,11 +294,25 @@ function detourLeg(a, b, zones, altitudeM, depth = 0) {
   let ux, uy;
   if (n > 1) { ux = h.P.x / n; uy = h.P.y / n; }
   else { const len = Math.hypot(h.dx, h.dy) || 1; ux = -h.dy / len; uy = h.dx / len; }
-  const D = { ...fromLocal(z, { x: ux * z.radiusM * 1.35, y: uy * z.radiusM * 1.35 }), alt: altitudeM, action: `Detour — avoid ${z.name}`, source: "detour", zone: z.name };
-  return [...detourLeg(a, D, zones, altitudeM, depth + 1), D, ...detourLeg(D, b, zones, altitudeM, depth + 1)];
+  const shiftM = Math.round(z.radiusM * 1.35 - h.dist);
+  const D = {
+    ...fromLocal(z, { x: ux * z.radiusM * 1.35, y: uy * z.radiusM * 1.35 }),
+    alt: altitudeM,
+    action: `Detour — avoid ${z.name}`,
+    source: "detour",
+    kind: "zone",
+    zone: z.name,
+    role: `Airspace bypass around ${z.name}`,
+    deviationM: Math.max(50, shiftM),
+    deviationDir: "offset",
+    why: `Keeps the drone ${fmtKm(z.radiusM * 0.35)} outside ${z.name} (${zoneKindLabel(z.kind)}). Flying straight would have cut ${fmtKm(Math.max(0, z.radiusM - h.dist))} into it.${note}`,
+    ifRemoved: `Removing this turn sends the straight leg ${fmtKm(Math.max(0, z.radiusM - h.dist))} into ${z.name}.`,
+  };
+  return [...detourLeg(a, D, zones, altitudeM, depth + 1, note), D, ...detourLeg(D, b, zones, altitudeM, depth + 1, note)];
 }
 
-function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, terrainOpts }) {
+function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, terrainOpts, zoneScale = 1 }) {
+  const note = zoneScale > 1 ? ` (Safest route: zones padded by +${Math.round((zoneScale - 1) * 100)}%.)` : "";
   const log = [];
   if (!start || !end) return { waypoints: points, log: [{ level: "warn", text: "Set start and end to plan a route" }], savedM: 0 };
   const restricted = areas.filter((a) => a.kind === "red");
@@ -244,7 +342,12 @@ function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, te
   const before = routeLen(start, kept, end);
   const ordered = orderPoints(start, end, kept);
   const after = routeLen(start, ordered, end);
-  if (before - after > 50) log.push({ level: "good", text: `Re-ordered ${kept.length} points for shortest path — saved ${(before - after) / 1000 >= 0.1 ? ((before - after) / 1000).toFixed(1) + " km" : Math.round(before - after) + " m"}` });
+  if (before - after > 50) {
+    log.push({
+      level: "good",
+      text: `Re-ordered ${kept.length} points for shortest path — saved ${(before - after) / 1000 >= 0.1 ? ((before - after) / 1000).toFixed(1) + " km" : Math.round(before - after) + " m"}`,
+    });
+  }
 
   const seq = [start, ...ordered, end];
   const out = [];
@@ -252,11 +355,11 @@ function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, te
   const firstCruise = ordered.length ? ordered[0].alt ?? altitudeM : altitudeM;
   const lastCruise = ordered.length ? ordered[ordered.length - 1].alt ?? altitudeM : altitudeM;
   let tAdded = 0, tLegs = 0, tExtra = 0;
+
   for (let i = 0; i < seq.length - 1; i++) {
     const a = seq[i], b = seq[i + 1];
     if (i > 0) out.push(a);
     if (tOn) {
-      // terrain-aware: one A* pass that avoids both ridges and restricted / caution zones
       const altA = i === 0 ? firstCruise : a.alt ?? altitudeM;
       const altB = i === seq.length - 2 ? lastCruise : b.alt ?? altitudeM;
       const legAlt = Math.min(altA, altB);
@@ -267,9 +370,36 @@ function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, te
       if (ridge == null && !zoneBlock) continue;
       const by = findTerrainBypass(a, b, { ceilingAMSL, minClearM: minClear, zones: zonesHere });
       if (by && by.length) {
-        const pts = by.map((p) => ridge != null
-          ? { ...p, alt: legAlt, action: `Terrain bypass — ridge ${Math.round(ridge)} m`, source: "detour", kind: "terrain" }
-          : { ...p, alt: legAlt, action: `Detour — avoid ${zoneBlock.name}`, source: "detour", kind: "zone", zone: zoneBlock.name });
+        const needAlt = ridge != null ? Math.ceil((ridge + minClear - launchElev) / 10) * 10 : 0;
+        const pts = by.map((p) => {
+          const devM = Math.round(segApproach(a, b, p).dist);
+          return ridge != null
+            ? {
+                ...p,
+                alt: legAlt,
+                action: `Terrain bypass — ridge ${Math.round(ridge)} m`,
+                source: "detour",
+                kind: "terrain",
+                role: `Ridge bypass (${Math.round(ridge)} m peak)`,
+                deviationM: devM,
+                deviationDir: "bypass",
+                why: `Goes around a ${Math.round(ridge)} m ridge. Flying straight would need ${needAlt} m above take-off; this path stays at ${legAlt} m and keeps at least ${minClear} m above ground.${zoneBlock ? ` Also stays clear of ${zoneBlock.name}.` : ""}`,
+                ifRemoved: `Removing this bypass drives the straight track into the ${Math.round(ridge)} m ridge unless you raise altitude to ≥ ${needAlt} m.`,
+              }
+            : {
+                ...p,
+                alt: legAlt,
+                action: `Detour — avoid ${zoneBlock.name}`,
+                source: "detour",
+                kind: "zone",
+                zone: zoneBlock.name,
+                role: `Airspace & terrain bypass around ${zoneBlock.name}`,
+                deviationM: devM,
+                deviationDir: "bypass",
+                why: `Keeps clear of ${zoneBlock.name} (${zoneKindLabel(zoneBlock.kind)}) over terrain safe at ${legAlt} m.${note}`,
+                ifRemoved: `Removing this detour cuts straight into ${zoneBlock.name}.`,
+              };
+        });
         if (ridge != null) { tAdded += pts.length; tLegs++; tExtra += routeLen(a, pts, b) - haversine(a, b); }
         else detourZones.set(zoneBlock.name, (detourZones.get(zoneBlock.name) || 0) + pts.length);
         out.push(...pts);
@@ -279,9 +409,8 @@ function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, te
         const need = Math.ceil((ridge + minClear - launchElev) / 10) * 10;
         log.push({ level: "bad", text: `No terrain-free path at ${legAlt} m on leg ${i + 1} (ridge ${Math.round(ridge)} m) — raise to ≥ ${need} m or move points` });
       }
-      // fall through to the simple zone detour
     }
-    const det = detourLeg(a, b, avoidZones, altitudeM);
+    const det = detourLeg(a, b, avoidZones, altitudeM, 0, note);
     det.forEach((d) => detourZones.set(d.zone, (detourZones.get(d.zone) || 0) + 1));
     out.push(...det);
   }
@@ -293,1589 +422,2548 @@ function optimizeRoute({ start, end, points, areas, altitudeM, missionTypeId, te
     ? { ...p, id: `AV${++av}`, label: p.kind === "terrain" ? "⛰" : "↷" }
     : { ...p, id: `WP${++wp}`, label: String(wp) }));
 
-  if (!log.length) log.push({ level: "good", text: kept.length ? "Route already optimal — no changes needed" : "Direct route is clear of restricted zones" });
+  if (!log.length) log.push({ level: "good", text: kept.length ? "Route already optimal — straight legs clear of hazards" : "Direct straight route is clear of restricted zones" });
   return { waypoints, log, savedM: Math.max(0, before - after) };
 }
 
-// Fallback generator when ../utils/waypoints can't handle the input (e.g. DJI platform or custom coordinates).
-function patternWaypoints(start, end, missionTypeId, altitudeM) {
-  const action = defaultAction(missionTypeId);
-  const dist = haversine(start, end);
-  if (dist < 200) {
-    return Array.from({ length: 8 }, (_, i) => {
-      const ang = (i / 8) * 2 * Math.PI;
-      return { ...fromLocal(start, { x: Math.cos(ang) * 1500, y: Math.sin(ang) * 1500 }), alt: altitudeM, action };
-    });
-  }
-  const n = Math.max(3, Math.min(12, Math.round(dist / 3000)));
-  const off = missionTypeId === "SURV" ? Math.min(1500, dist * 0.06) : 0;
-  const B = toLocal(start, end);
-  const len = Math.hypot(B.x, B.y) || 1;
-  const px = -B.y / len, py = B.x / len;
-  return Array.from({ length: n }, (_, k) => {
-    const i = k + 1, t = i / (n + 1), s = off ? (i % 2 ? 1 : -1) * off : 0;
-    return { ...fromLocal(start, { x: B.x * t + px * s, y: B.y * t + py * s }), alt: altitudeM, action };
-  });
+/* ═══ FLIGHT-PLAN STANDARDS ════════════════════════════════════════════════ */
+const CORRIDOR_M = 250;
+const LINK_FREQ_GHZ = 2.4;
+const GCS_ANT_M = 2;
+const TASK_RE = /hover|loiter|orbit|scan|survey|observe|capture|photo|inspect/i;
+const WP_TYPES = {
+  LP: "Launch point", LZ: "Landing zone", TP: "Turn point", CP: "Checkpoint", OP: "Observation point", SV: "Survey point",
+};
+function wpType(p) {
+  if (p.id === "START") return { code: "LP", name: WP_TYPES.LP };
+  if (p.id === "END") return { code: "LZ", name: WP_TYPES.LZ };
+  if (p.source === "detour") return { code: "TP", name: p.kind === "terrain" ? "Turn point (terrain)" : "Turn point (airspace)" };
+  if (/survey/i.test(p.action || "")) return { code: "SV", name: WP_TYPES.SV };
+  if (TASK_RE.test(p.action || "")) return { code: "OP", name: WP_TYPES.OP };
+  return { code: "CP", name: WP_TYPES.CP };
 }
 
-/* ── Weather simulation (unchanged model) ─────────────────────────────────── */
-function hash(n) {
-  let h = 2166136261;
-  const s = String(n);
-  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
-  return ((h >>> 0) % 10000) / 10000;
+function latLngToUTM(lat, lng) {
+  const a = 6378137, f = 1 / 298.257223563, k0 = 0.9996, e2 = f * (2 - f), ep2 = e2 / (1 - e2);
+  const zone = Math.floor((lng + 180) / 6) + 1;
+  const lon0 = toRad((zone - 1) * 6 - 180 + 3);
+  const p = toRad(lat), l = toRad(lng);
+  const N = a / Math.sqrt(1 - e2 * Math.sin(p) ** 2), T = Math.tan(p) ** 2, C = ep2 * Math.cos(p) ** 2, A = Math.cos(p) * (l - lon0);
+  const M = a * ((1 - e2 / 4 - (3 * e2 ** 2) / 64 - (5 * e2 ** 3) / 256) * p
+    - ((3 * e2) / 8 + (3 * e2 ** 2) / 32 + (45 * e2 ** 3) / 1024) * Math.sin(2 * p)
+    + ((15 * e2 ** 2) / 256 + (45 * e2 ** 3) / 1024) * Math.sin(4 * p)
+    - ((35 * e2 ** 3) / 3072) * Math.sin(6 * p));
+  const easting = k0 * N * (A + ((1 - T + C) * A ** 3) / 6 + ((5 - 18 * T + T * T + 72 * C - 58 * ep2) * A ** 5) / 120) + 500000;
+  let northing = k0 * (M + N * Math.tan(p) * ((A * A) / 2 + ((5 - T + 9 * C + 4 * C * C) * A ** 4) / 24 + ((61 - 58 * T + T * T + 600 * C - 330 * ep2) * A ** 6) / 720));
+  if (lat < 0) northing += 10000000;
+  return { zone, easting, northing };
 }
-function weatherAt(lat, lng, when) {
-  const d = new Date(when);
-  const hour = d.getHours();
-  const dayOfYear = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000);
-  const seed = `${lat.toFixed(2)}_${lng.toFixed(2)}_${dayOfYear}_${hour}`;
-  const latFactor = (35 - Math.abs(lat)) * 0.8;
-  const seasonal = Math.cos(((dayOfYear - 172) / 365) * 2 * Math.PI) * -8 + 4;
-  const diurnal = Math.sin(((hour - 6) / 24) * 2 * Math.PI) * 6;
-  const noiseT = (hash(seed + "t") - 0.5) * 6;
-  const temp = Math.round(latFactor + seasonal + diurnal + noiseT + 12);
-  const windBase = 8 + Math.abs(hour - 12) * 0.6;
-  const wind = Math.round(windBase + hash(seed + "w") * 18);
-  const gust = Math.round(wind + 6 + hash(seed + "g") * 14);
-  const monsoon = dayOfYear >= 152 && dayOfYear <= 273;
-  const rainChance = monsoon ? 0.55 : 0.15;
-  const rainRoll = hash(seed + "r");
-  const rain = rainRoll < rainChance ? parseFloat((rainRoll * 6).toFixed(1)) : 0;
-  let vis = 10;
-  if (rain > 1) vis = Math.max(2, 10 - rain * 2);
-  if (hour < 8 && temp < 8 && hash(seed + "f") < 0.4) vis = Math.max(1, vis - 4);
-  const cloud = rainRoll < rainChance ? 60 + Math.round(hash(seed + "c") * 40) : Math.round(hash(seed + "c") * 50);
-  const icingRisk = temp < 0 ? "HIGH" : temp < 5 ? "MEDIUM" : "LOW";
+function toMGRS(lat, lng, digits = 5) {
+  if (lat < -80 || lat > 84) return "—";
+  const { zone, easting, northing } = latLngToUTM(lat, lng);
+  const band = "CDEFGHJKLMNPQRSTUVWXX"[Math.floor((lat + 80) / 8)];
+  const col = ["ABCDEFGH", "JKLMNPQR", "STUVWXYZ"][(zone - 1) % 3][Math.floor(easting / 100000) - 1];
+  const row = "ABCDEFGHJKLMNPQRSTUV"[(Math.floor(northing / 100000) + (zone % 2 === 0 ? 5 : 0)) % 20];
+  const e = String(Math.floor(easting % 100000)).padStart(5, "0").slice(0, digits);
+  const n = String(Math.floor(northing % 100000)).padStart(5, "0").slice(0, digits);
+  return `${zone}${band} ${col}${row} ${e} ${n}`;
+}
+
+function radioLOS(gcs, gcsAMSL, p, pAMSL) {
+  const D = haversine(gcs, p);
+  if (D < 50 || gcsAMSL == null || pAMSL == null) return { status: "clear", D };
+  let worst = null;
+  for (let k = 1; k < 60; k++) {
+    const t = k / 60;
+    const g = elevationAt(gcs.lat + (p.lat - gcs.lat) * t, gcs.lng + (p.lng - gcs.lng) * t);
+    if (g == null) continue;
+    const d1 = D * t, d2 = D - d1;
+    const bulge = (d1 * d2) / (2 * 8.5e6);
+    const line = gcsAMSL + (pAMSL - gcsAMSL) * t;
+    const fres = 17.32 * Math.sqrt(((d1 / 1000) * (d2 / 1000)) / (LINK_FREQ_GHZ * (D / 1000)));
+    const margin = line - (g + bulge);
+    const score = margin - 0.6 * fres;
+    if (!worst || score < worst.score) worst = { score, margin, fres, g, d1 };
+  }
+  if (!worst) return { status: "unknown", D };
   return {
-    temp, wind, gust, rain, visibility: Math.round(vis), cloud, icingRisk,
-    condition: rain > 2 ? "Rain" : rain > 0.3 ? "Showers" : cloud > 70 ? "Cloudy" : cloud > 30 ? "Partly Cloudy" : "Clear",
-    source: "Simulated forecast (deterministic)",
+    status: worst.margin < 0 ? "blocked" : worst.score < 0 ? "marginal" : "clear",
+    D,
+    obsElev: worst.g,
+    obsDistM: worst.d1,
+    margin: worst.margin,
   };
 }
-function weatherRisk(weather, missionTypeId) {
-  const reasons = []; let score = 0;
-  if (weather.gust > 35) { score += 40; reasons.push({ level: "bad", text: `Gusts ${weather.gust} kt exceed safe limit` }); }
-  else if (weather.gust > 25) { score += 20; reasons.push({ level: "warn", text: `Gusts ${weather.gust} kt — caution` }); }
-  if (weather.rain > 2) { score += 30; reasons.push({ level: "bad", text: `Heavy rain ${weather.rain} mm/h` }); }
-  else if (weather.rain > 0.5) { score += 12; reasons.push({ level: "warn", text: `Light rain ${weather.rain} mm/h` }); }
-  if (weather.visibility < 3) { score += 25; reasons.push({ level: "bad", text: `Low visibility ${weather.visibility} km` }); }
-  else if (weather.visibility < 6) { score += 10; reasons.push({ level: "warn", text: `Reduced visibility ${weather.visibility} km` }); }
-  if (weather.temp < 0) { score += 15; reasons.push({ level: "warn", text: `Freezing ${weather.temp}°C — battery capacity reduced` }); }
-  else if (weather.temp > 42) { score += 15; reasons.push({ level: "warn", text: `Extreme heat ${weather.temp}°C` }); }
-  if (weather.icingRisk === "HIGH") { score += 30; reasons.push({ level: "bad", text: "Icing risk HIGH" }); }
-  if (missionTypeId === "ATK" && weather.visibility < 5) { score += 20; reasons.push({ level: "bad", text: "Mission requires clear visibility" }); }
-  if (missionTypeId === "SURV" && weather.cloud > 80) { score += 15; reasons.push({ level: "warn", text: "Heavy cloud reduces surveillance" }); }
-  score = Math.min(100, score);
-  const rating = score < 25 ? "LOW" : score < 55 ? "MODERATE" : score < 75 ? "HIGH" : "NO-GO";
-  if (!reasons.length) reasons.push({ level: "good", text: "Weather within safe limits" });
-  return { score, rating, reasons };
-}
-const ratingColorOf = (r) => (r === "LOW" ? "#22c55e" : r === "MODERATE" ? "#f59e0b" : r === "HIGH" ? "#ef4444" : "#dc2626");
 
-/* ── Energy / endurance model ─────────────────────────────────────────────── */
-function energyModel({ drone, payloadKg, weather, distanceM, altitudeM, waypoints }) {
-  const payloadFactor = drone.payload > 0 ? 1 - Math.min(payloadKg / drone.payload, 1) * 0.12 : 1;
-  const tempFactor =
-    weather.temp < 15 ? Math.max(0.6, 1 - (15 - weather.temp) * 0.01)
-    : weather.temp > 35 ? Math.max(0.7, 1 - (weather.temp - 35) * 0.015)
-    : 1;
-  const windFactor = 1 - Math.min(0.3, weather.wind * 0.006);
-  const availableMin = drone.endurance_sea * payloadFactor * tempFactor * windFactor;
-  const reserveMin = availableMin * 0.2;
-  const cruiseKmh = drone.endurance_sea > 0 ? drone.range_sea / (drone.endurance_sea / 60) : 60;
-  const groundKmh = Math.max(10, cruiseKmh * (1 - Math.min(0.35, weather.wind * 0.008)));
-  const transitMin = (distanceM / 1000 / groundKmh) * 60;
-  const climbMin = ((altitudeM / 2.5) / 60) * 2;
-  const taskPoints = waypoints.filter((w) => /hover|loiter|orbit|scan|survey|observe|capture|photo|inspect/i.test(w.action || "")).length;
-  const taskMin = taskPoints * 1.0;
-  const requiredMin = transitMin + climbMin + taskMin;
-  const marginMin = availableMin - reserveMin - requiredMin;
-  const usage = requiredMin / Math.max(availableMin, 0.001);
-  const status = marginMin < 0 ? "bad" : marginMin < availableMin * 0.1 ? "warn" : "good";
-  const roundTripRadiusM = Math.max(0, ((availableMin - reserveMin - climbMin) / 2 / 60) * groundKmh * 1000);
-  return { payloadFactor, tempFactor, windFactor, availableMin, reserveMin, cruiseKmh, groundKmh, transitMin, climbMin, taskMin, requiredMin, marginMin, usage, status, roundTripRadiusM };
+/* ═══ WIND, WEATHER & ICING ════════════════════════════════════════════════ */
+function bearingDeg(a, b) {
+  const p1 = toRad(a.lat), p2 = toRad(b.lat), dl = toRad(b.lng - a.lng);
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
-
-/* ── DJI forecast fit ─────────────────────────────────────────────────────── */
-function parseTempRange(str = "") {
-  const m = str.match(/(-?\d+)\s*[^\dC\s-]{0,2}C\s*to\s*(-?\d+)\s*[^\dC\s-]{0,2}C/);
-  return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
-}
-function djiFit(drone, weather) {
-  const checks = [];
-  const op = parseTempRange(drone.tempLimits?.operating);
-  if (op) checks.push({ ok: weather.temp >= op[0] && weather.temp <= op[1], text: `Forecast ${weather.temp}°C vs operating ${op[0]}°C to ${op[1]}°C` });
-  const opt = parseTempRange(drone.tempLimits?.batteryOptimal);
-  if (opt && weather.temp < opt[0]) checks.push({ ok: null, text: `Below battery optimum (${opt[0]}°C) — pre-heat, expect ~${Math.round(opt[0] - weather.temp)}% capacity loss` });
-  const windMs = parseFloat(drone.maxWindResist);
-  if (!isNaN(windMs)) {
-    const limitKt = Math.round(windMs * 1.944);
-    checks.push({ ok: weather.gust <= limitKt, text: `Gusts ${weather.gust} kt vs wind limit ${limitKt} kt (${windMs} m/s)` });
+function legWinds(path, weather, cruiseKmh) {
+  const out = [];
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1], b = path[i];
+    const L = haversine(a, b);
+    if (L < 30) continue;
+    const brg = bearingDeg(a, b);
+    const rel = toRad(brg - (weather.windDir ?? 270));
+    const head = (weather.wind ?? 0) * Math.cos(rel);
+    const cross = Math.abs((weather.wind ?? 0) * Math.sin(rel));
+    const gsKmh = Math.max(5, cruiseKmh - head * 1.852);
+    out.push({ i, from: a.id, to: b.id, L, brg, head, cross, gsKmh, mid: { lat: (a.lat + b.lat) / 2, lng: (a.lng + b.lng) / 2 } });
   }
-  if (weather.rain > 0.5) {
-    const ip = /IP\d{2}/.test(drone.tempLimits?.operating || "");
-    checks.push({ ok: ip ? true : null, text: ip ? "Rated for rain (IP rating)" : `Rain ${weather.rain} mm/h — no IP rating listed` });
+  return out;
+}
+function windLimitKt(drone) {
+  if (drone?.isDJI) {
+    const ms = parseFloat(drone.dji?.maxWindResist);
+    if (ms) return { kt: Math.round(ms * 1.944), src: `${drone.dji.name} spec (${ms} m/s)` };
   }
-  const fail = checks.some((c) => c.ok === false);
-  const warn = checks.some((c) => c.ok === null);
-  return { checks, status: fail ? "bad" : warn ? "warn" : "good" };
+  const own = drone?.maxWind_kt ?? drone?.windLimitKt ?? drone?.maxWindKt;
+  if (Number.isFinite(own)) return { kt: own, src: "platform data" };
+  const fixedWing = /fixed|wing/i.test(drone?.name || "");
+  return { kt: fixedWing ? 30 : 23, src: fixedWing ? "typical fixed-wing" : "typical multirotor" };
+}
+const compass16 = (deg) => ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"][Math.round((((deg % 360) + 360) % 360) / 22.5) % 16];
+
+function normalizeIcing(raw, tempC, weather) {
+  if (raw && typeof raw === "object") {
+    const level = raw.level || (raw.severity === "high" || raw.icing ? "bad" : raw.severity === "moderate" ? "warn" : "good");
+    const label = raw.label || raw.status || raw.text || (level === "bad" ? "Snow / Icing" : level === "warn" ? "Cold / Frost" : "No icing");
+    const detail = raw.detail || raw.reason || raw.note || "";
+    return { level, label, detail };
+  }
+  if (typeof raw === "string") {
+    const bad = /ice|icing|snow|freez|severe/i.test(raw);
+    const warn = /cold|frost|caution|marginal/i.test(raw);
+    return { level: bad ? "bad" : warn ? "warn" : "good", label: raw, detail: "" };
+  }
+  const wet = (weather?.rain ?? 0) > 0 || (weather?.cloud ?? 0) > 75 || (weather?.vis ?? 10) < 4;
+  if (tempC <= 0 && wet) return { level: "bad", label: "Snow / Icing risk", detail: `${tempC.toFixed(1)}°C with moisture` };
+  if (tempC <= 2) return { level: "warn", label: "Near-freezing", detail: `${tempC.toFixed(1)}°C — monitor props & battery` };
+  return { level: "good", label: "No icing", detail: `${tempC.toFixed(1)}°C` };
 }
 
-/* ── Export helpers ───────────────────────────────────────────────────────── */
-function download(filename, text, mime) {
-  const blob = new Blob([text], { type: mime });
+const WEATHER_PRESETS = [
+  { id: "clear", name: "Clear VFR", temp: 22, wind: 7, gust: 11, windDir: 280, rain: 0, vis: 12, cloud: 15, cloudBaseM: 2200 },
+  { id: "breezy", name: "Mountain Gusts", temp: 14, wind: 17, gust: 25, windDir: 310, rain: 0, vis: 10, cloud: 40, cloudBaseM: 1500 },
+  { id: "rain", name: "Monsoon Shower", temp: 16, wind: 14, gust: 21, windDir: 220, rain: 4.5, vis: 4, cloud: 85, cloudBaseM: 450 },
+  { id: "snow", name: "High-Alt Snow / Icing", temp: 2, wind: 15, gust: 22, windDir: 330, rain: 1.8, vis: 3.5, cloud: 90, cloudBaseM: 500 },
+];
+
+/* ═══ ROUTE PROFILES ═══════════════════════════════════════════════════════ */
+const PROFILES = {
+  shortest: {
+    label: "Shortest", icon: "➝", color: "#38bdf8", zoneScale: 1, clearMul: 1,
+    blurb: "Most direct legal path: least flying time and battery.",
+  },
+  safest: {
+    label: "Safest", icon: "🛡", color: "#22c55e", zoneScale: 1.5, clearMul: 2,
+    blurb: "Pads every zone by 50% and doubles terrain clearance.",
+  },
+  camera: {
+    label: "Best camera", icon: "📷", color: "#a855f7", zoneScale: 1, clearMul: 1, camera: true,
+    blurb: "Flies lower for sharper GSD detail while staying clear of terrain.",
+  },
+};
+
+/* ═══ ENERGY & READINESS ═══════════════════════════════════════════════════ */
+const BINGO_PCT = 25;
+const JOKER_PCT = 35;
+
+function computeEnergy({ drone, payloadKg, altitudeM, distanceM, weather, legWindList, launchElevM = 300 }) {
+  const baseEndur = drone?.endurance_sea || 35;
+  const baseRangeKm = drone?.range_sea || 20;
+  const cruiseKmh = Math.max(18, Math.min(85, (baseRangeKm / (baseEndur / 60)) || 42));
+  const altAMSL = launchElevM + altitudeM;
+  const altFactor = Math.max(0.6, 1 - Math.max(0, altAMSL - 500) / 14000);
+  const coldFactor = weather.temp < 5 ? Math.max(0.65, 1 - (5 - weather.temp) * 0.022) : 1;
+  const maxPay = drone?.isDJI ? 0 : (drone?.payload || 2);
+  const payRatio = maxPay > 0 ? Math.min(1.3, payloadKg / maxPay) : 0;
+  const payFactor = drone?.isDJI ? 1 : Math.max(0.65, 1 - payRatio * 0.28);
+  const effEndur = Math.max(5, baseEndur * altFactor * coldFactor * payFactor);
+
+  let flightMin = 0;
+  if (legWindList && legWindList.length) {
+    for (const lw of legWindList) flightMin += ((lw.L / 1000) / lw.gsKmh) * 60;
+  } else {
+    flightMin = ((distanceM / 1000) / cruiseKmh) * 60;
+  }
+  if (distanceM > 0) flightMin += 1.2;
+  const groundKmh = flightMin > 0 ? (distanceM / 1000) / (flightMin / 60) : cruiseKmh;
+  const battUsedPct = Math.min(130, (flightMin / effEndur) * 100);
+  const battRemainPct = Math.max(0, 100 - battUsedPct);
+  return { cruiseKmh, groundKmh, effEndur, flightMin, battUsedPct, battRemainPct, altFactor, coldFactor, payFactor };
+}
+
+/* ═══ MAP HELPERS ══════════════════════════════════════════════════════════ */
+function MapBridge({ mapRef, addMode, onAdd }) {
+  const map = useMap();
+  useEffect(() => { mapRef.current = map; }, [map, mapRef]);
+  useMapEvents({
+    click(e) {
+      if (addMode) onAdd({ lat: +e.latlng.lat.toFixed(6), lng: +e.latlng.lng.toFixed(6) });
+    },
+  });
+  return null;
+}
+
+function downloadFile(name, content, mime = "text/plain") {
+  const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
-  a.href = url; a.download = filename;
-  document.body.appendChild(a); a.click(); a.remove();
+  a.href = url;
+  a.download = name;
+  a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
-const xml = (s) => String(s ?? "").replace(/[<>&'"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" }[c]));
-function toGeoJSON(missionId, path) {
-  return JSON.stringify({
-    type: "FeatureCollection",
-    features: [
-      { type: "Feature", properties: { name: missionId, kind: "route" }, geometry: { type: "LineString", coordinates: path.map((p) => [p.lng, p.lat, p.alt]) } },
-      ...path.map((p) => ({ type: "Feature", properties: { id: p.id, alt: p.alt, action: p.action }, geometry: { type: "Point", coordinates: [p.lng, p.lat, p.alt] } })),
-    ],
-  }, null, 2);
-}
-function toKML(missionId, path) {
-  const coords = path.map((p) => `${p.lng},${p.lat},${p.alt}`).join(" ");
-  const marks = path.map((p) => `<Placemark><name>${xml(p.id)}</name><description>${xml(p.action)} · ${p.alt} m</description><Point><altitudeMode>relativeToGround</altitudeMode><coordinates>${p.lng},${p.lat},${p.alt}</coordinates></Point></Placemark>`).join("\n");
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${xml(missionId)}</name>
-<Style id="route"><LineStyle><color>ff5ec522</color><width>3</width></LineStyle></Style>
-<Placemark><name>Route</name><styleUrl>#route</styleUrl><LineString><altitudeMode>relativeToGround</altitudeMode><coordinates>${coords}</coordinates></LineString></Placemark>
-${marks}
-</Document></kml>`;
-}
 
-const fmtMin = (m) => {
-  if (!isFinite(m)) return "—";
-  const s = Math.max(0, Math.round(m * 60));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-};
-const fmtKm = (m) => `${(m / 1000).toFixed(1)} km`;
-const fmtLL = (p) => (p ? `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}` : "—");
-const isTyping = (el) => el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA" || el.isContentEditable);
-const pad = (n) => String(n).padStart(2, "0");
-const round6 = (v) => Math.round(v * 1e6) / 1e6;
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   UI PIECES
-   ═══════════════════════════════════════════════════════════════════════════ */
-function GlobalStyles() {
-  return (
-    <style>{`
-      @keyframes dma-pulse { 0% { transform: scale(.6); opacity: .9 } 100% { transform: scale(2.4); opacity: 0 } }
-      @keyframes dma-scan { 0% { transform: translateY(-100%) } 100% { transform: translateY(100%) } }
-      @keyframes dma-blink { 0%,100% { opacity: 1 } 50% { opacity: .35 } }
-      .dma-drone { position: relative; width: 36px; height: 36px; display: grid; place-items: center; }
-      .dma-drone span { position: absolute; inset: 6px; border-radius: 50%; border: 2px solid #38bdf8; animation: dma-pulse 1.6s ease-out infinite; }
-      .dma-drone b { color: #38bdf8; font-size: 18px; text-shadow: 0 0 10px #38bdf8, 0 0 20px #38bdf8; }
-      .dma-site { width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; font: 900 11px/1 ui-monospace, monospace;
-        color: #040d08; background: var(--c); box-shadow: 0 0 14px var(--c); border: 2px solid #040d08; }
-      .dma-wp { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font: 900 10px/1 ui-monospace, monospace;
-        color: var(--c); background: #040d08; border: 2px solid var(--c); box-shadow: 0 0 10px var(--c); }
-      .dma-wp.locked { background: var(--c); color: #040d08; }
-      .dma-wp.detour { border-style: dashed; font-size: 13px; }
-      .dma-strike { position: relative; width: 34px; height: 34px; display: grid; place-items: center; }
-      .dma-strike span { position: absolute; inset: 4px; border-radius: 50%; border: 2px solid #ef4444; animation: dma-pulse 1.2s ease-out infinite; }
-      .dma-strike b { color: #ef4444; font-size: 18px; font-weight: 900; text-shadow: 0 0 10px #ef4444; }
-      .dma-grid { background-image: linear-gradient(rgba(34,197,94,.06) 1px, transparent 1px), linear-gradient(90deg, rgba(34,197,94,.06) 1px, transparent 1px); background-size: 28px 28px; }
-      .dma-scanline::after { content: ""; position: absolute; inset: 0; pointer-events: none; z-index: 400; background: linear-gradient(transparent 0%, rgba(34,197,94,.07) 50%, transparent 100%); animation: dma-scan 6s linear infinite; }
-      .dma-blink { animation: dma-blink 1.2s ease-in-out infinite; }
-      .dma-picking .leaflet-container { cursor: crosshair !important; }
-      .dma-scroll::-webkit-scrollbar { width: 6px; height: 6px } .dma-scroll::-webkit-scrollbar-thumb { background: rgba(34,197,94,.25); border-radius: 3px }
-      @media print { .dma-noprint { display: none !important } }
-    `}</style>
-  );
-}
-
-function StepCard({ n, title, right, children, tone }) {
-  return (
-    <div className="glass rounded-xl p-4 border" style={{ borderColor: tone ? `${tone}55` : "rgba(255,255,255,0.06)" }}>
-      <div className="flex items-center justify-between mb-3 gap-2">
-        <div className="text-[11px] font-black text-accent uppercase tracking-wider flex items-center gap-2">
-          <span className="w-5 h-5 rounded-md grid place-items-center bg-accent/15 border border-accent/30 text-[10px]">{n}</span>
-          {title}
-        </div>
-        {right}
-      </div>
-      {children}
-    </div>
-  );
-}
-function Pill({ color, children, blink }) {
-  return (
-    <span className={`text-[9px] px-2 py-0.5 rounded font-black tracking-wider whitespace-nowrap ${blink ? "dma-blink" : ""}`}
-      style={{ background: `${color}20`, color, border: `1px solid ${color}60` }}>{children}</span>
-  );
-}
-function ReadinessRing({ score, status }) {
-  const c = READY_COLOR[status];
-  const r = 26, C = 2 * Math.PI * r;
-  return (
-    <svg width="66" height="66" viewBox="0 0 66 66" className="flex-shrink-0">
-      <circle cx="33" cy="33" r={r} fill="none" stroke="rgba(255,255,255,.08)" strokeWidth="6" />
-      <circle cx="33" cy="33" r={r} fill="none" stroke={c} strokeWidth="6" strokeLinecap="round"
-        strokeDasharray={`${(score / 100) * C} ${C}`} transform="rotate(-90 33 33)" style={{ filter: `drop-shadow(0 0 6px ${c})`, transition: "stroke-dasharray .5s" }} />
-      <text x="33" y="31" textAnchor="middle" fill="#fff" fontSize="15" fontWeight="900" fontFamily="ui-monospace,monospace">{score}</text>
-      <text x="33" y="44" textAnchor="middle" fill={c} fontSize="8" fontWeight="900" letterSpacing="1">{status}</text>
-    </svg>
-  );
-}
-function HudBar({ missionId, clock, readiness, mission, drone }) {
-  const c = READY_COLOR[readiness.status];
-  return (
-    <header className="glass rounded-xl px-4 py-2.5 flex items-center gap-4 flex-shrink-0 relative overflow-hidden dma-grid border" style={{ borderColor: `${c}40` }}>
-      <ReadinessRing score={readiness.score} status={readiness.status} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-[10px] uppercase tracking-[0.3em] text-accent font-bold">Drone Mission Assist</span>
-          <span className="text-[10px] font-mono text-slate-500">{missionId}</span>
-        </div>
-        <div className="text-white font-black text-lg leading-tight truncate">
-          {mission?.name || "Mission"} <span className="text-slate-500 font-normal">·</span> <span className="text-slate-300 text-sm font-semibold">{drone?.name}</span>
-          {drone?.isDJI && <span className="ml-2 align-middle"><Pill color="#38bdf8">DJI</Pill></span>}
-        </div>
-        <div className="flex gap-x-3 gap-y-0.5 flex-wrap mt-0.5">
-          {readiness.blockers.slice(0, 2).map((b, i) => <span key={`b${i}`} className="text-[10px] text-bad">✕ {b}</span>)}
-          {readiness.warnings.slice(0, readiness.blockers.length ? 1 : 3).map((w, i) => <span key={`w${i}`} className="text-[10px] text-warn">▲ {w}</span>)}
-          {!readiness.blockers.length && !readiness.warnings.length && <span className="text-[10px] text-good">● All systems nominal — cleared for launch</span>}
-        </div>
-      </div>
-      <div className="hidden md:block text-right font-mono flex-shrink-0">
-        <div className="text-[18px] text-white font-black tracking-wider">{clock.toLocaleTimeString("en-IN", { hour12: false })}</div>
-        <div className="text-[10px] text-slate-500">IST · {clock.toISOString().slice(11, 19)}Z</div>
-      </div>
-    </header>
-  );
-}
-function WeatherCell({ label, value }) {
-  return (
-    <div className="bg-panelLight rounded border border-white/5 px-1.5 py-1">
-      <div className="text-[8px] uppercase text-slate-500">{label}</div>
-      <div className="text-[10px] text-white font-bold font-mono">{value}</div>
-    </div>
-  );
-}
-function Summary({ label, value, color, sub }) {
-  return (
-    <div className="glass rounded-xl p-3 border" style={{ borderColor: `${color}33` }}>
-      <div className="text-[10px] uppercase text-slate-500 tracking-wider">{label}</div>
-      <div className="text-lg font-black mt-0.5 font-mono truncate" style={{ color }}>{value}</div>
-      {sub && <div className="text-[9px] text-slate-500 truncate">{sub}</div>}
-    </div>
-  );
-}
-function Bar({ frac, color }) {
-  return (
-    <div className="h-1.5 rounded bg-white/10 overflow-hidden">
-      <div className="h-full transition-all" style={{ width: `${clamp01(frac) * 100}%`, background: color, boxShadow: `0 0 8px ${color}` }} />
-    </div>
-  );
-}
-function HudRow({ k, v, c }) {
-  return (
-    <div className="flex justify-between gap-2 py-[1px]">
-      <span className="text-slate-500" style={c ? { color: c } : undefined}>{k}</span>
-      <span className="text-white text-right truncate">{v}</span>
-    </div>
-  );
-}
-function ActionBtn({ children, onClick, disabled, primary, active, title }) {
-  return (
-    <button onClick={onClick} disabled={disabled} title={title}
-      className={`w-full text-[10px] font-bold px-2 py-1.5 rounded-lg border transition disabled:opacity-40 disabled:cursor-not-allowed ${
-        primary ? "bg-good text-slatebase border-good hover:bg-good/90"
-        : active ? "bg-sky-500/20 border-sky-400/60 text-sky-300"
-        : "bg-panelLight border-white/10 text-slate-200 hover:border-accent/50 hover:text-white"}`}>
-      {children}
-    </button>
-  );
-}
-function Empty({ text, action, actionLabel }) {
-  return (
-    <div className="h-full grid place-items-center text-center">
-      <div>
-        <div className="text-3xl mb-1 opacity-40">⌖</div>
-        <div className="text-[11px] text-slate-400">{text}</div>
-        {action && <button onClick={action} className="mt-2 text-[11px] px-3 py-1 rounded bg-good/20 text-good border border-good/40 font-bold">{actionLabel}</button>}
-      </div>
-    </div>
-  );
-}
-
-/* Decimal input that lets you type freely ("32.", "-") and only commits valid numbers */
-function NumIn({ value, onChange, min, max, placeholder, className = "", ariaLabel }) {
-  const [txt, setTxt] = useState(value == null ? "" : String(round6(value)));
-  useEffect(() => {
-    if (value == null) return;
-    if (parseFloat(txt) !== value) setTxt(String(round6(value)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-  const v = parseFloat(txt);
-  const bad = txt !== "" && (!isFinite(v) || (min != null && v < min) || (max != null && v > max));
-  return (
-    <input type="text" inputMode="decimal" value={txt} placeholder={placeholder} aria-label={ariaLabel}
-      onChange={(e) => {
-        setTxt(e.target.value);
-        const n = parseFloat(e.target.value);
-        if (isFinite(n) && (min == null || n >= min) && (max == null || n <= max)) onChange(n);
-      }}
-      className={`bg-panelLight rounded-md px-2 py-1.5 border text-white font-mono text-[11px] w-full min-w-0 ${bad ? "border-bad" : "border-white/10"} ${className}`} />
-  );
-}
-
-/* Route end-point picker: launch site or custom lat/lng */
-function PointPicker({ label, color, siteId, onSite, custom, onCustom, picking, onPick }) {
-  return (
-    <div className="mb-3">
-      <div className="flex items-center justify-between mb-1">
-        <div className="text-[10px] uppercase font-bold" style={{ color }}>{label}</div>
-        <button onClick={onPick} className={`text-[10px] px-2 py-0.5 rounded border ${picking ? "border-sky-400 text-sky-300 bg-sky-500/15 dma-blink" : "border-white/10 text-slate-400 hover:text-white"}`}>
-          ⌖ {picking ? "Click map…" : "Pick on map"}
-        </button>
-      </div>
-      <select value={siteId} onChange={(e) => onSite(e.target.value)}
-        className="w-full bg-panelLight text-sm rounded-lg p-2.5 border border-white/10 text-white">
-        {launchSites.map((s, i) => <option key={s.name} value={`L${i + 1}`}>{s.name}</option>)}
-        <option value="CUSTOM">✎ Custom coordinates (lat / lng)</option>
-      </select>
-      {siteId === "CUSTOM" && (
-        <div className="grid grid-cols-2 gap-2 mt-2">
-          <div><div className="text-[9px] text-slate-500 mb-0.5">LAT (−90…90)</div><NumIn value={custom.lat} min={-90} max={90} onChange={(lat) => onCustom({ ...custom, lat })} ariaLabel={`${label} latitude`} /></div>
-          <div><div className="text-[9px] text-slate-500 mb-0.5">LNG (−180…180)</div><NumIn value={custom.lng} min={-180} max={180} onChange={(lng) => onCustom({ ...custom, lng })} ariaLabel={`${label} longitude`} /></div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ── DJI modal ── */
-function DroneDataModal({ drone, weather, onClose }) {
-  if (!drone) return null;
-  const fit = djiFit(drone, weather);
-  return (
-    <div className="fixed inset-0 z-[1000] grid place-items-center bg-black/80 p-4 backdrop-blur-sm" onClick={onClose}>
-      <div className="glass rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto dma-scroll p-0 border border-accent/30 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="sticky top-0 bg-panelLight/95 backdrop-blur z-10 p-5 border-b border-accent/20 rounded-t-2xl">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <div className="w-12 h-12 rounded-xl bg-accent/20 grid place-items-center text-2xl">{drone.icon}</div>
-              <div>
-                <div className="text-[10px] uppercase tracking-[0.3em] text-accent font-bold">DJI Platform Data</div>
-                <h2 className="text-2xl font-black text-white">{drone.name}</h2>
-                <div className="text-[11px] text-slate-400">{drone.class}</div>
-              </div>
-            </div>
-            <button onClick={onClose} className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white text-xl transition" aria-label="Close">✕</button>
-          </div>
-        </div>
-        <div className="p-5 space-y-5">
-          <FitCard fit={fit} />
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <StatBox icon="⚖️" label="Weight" value={drone.weight} />
-            <StatBox icon="⏱️" label="Max Flight Time" value={drone.maxFlightTime} />
-            <StatBox icon="💨" label="Wind Resistance" value={drone.maxWindResist} />
-            <StatBox icon="⛰️" label="Max Altitude" value={drone.maxTakeoffAlt} />
-          </div>
-          <Section title="Sensors & Payload" icon="📷">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              <DataRow label="Wide Camera" value={drone.sensors.wide} />
-              <DataRow label="Telephoto" value={drone.sensors.tele} />
-              <DataRow label="Thermal" value={drone.sensors.thermal} />
-              <DataRow label="Laser Rangefinder" value={drone.sensors.laser} />
-            </div>
-          </Section>
-          <Section title="AI Vision & Obstacle Avoidance" icon="👁️">
-            <p className="text-[12px] text-slate-300 mb-2">{drone.aiVision.summary}</p>
-            <div className="flex flex-wrap gap-1.5">
-              {drone.aiVision.features.map((f, i) => <span key={i} className="text-[10px] px-2 py-0.5 rounded-full bg-accent/15 text-accent border border-accent/30">{f}</span>)}
-            </div>
-          </Section>
-          <Section title="Jammer / GNSS Interference" icon="📡"><p className="text-[12px] text-slate-300">{drone.jammer}</p></Section>
-          {drone.enduranceFactors && (
-            <Section title="Endurance Factors" icon="⏳">
-              <DataRow label="Battery Life" value={drone.enduranceFactors.batteryLife} />
-              <DataRow label="Wind Impact" value={drone.enduranceFactors.windImpact} />
-              <DataRow label="Payload Impact" value={drone.enduranceFactors.payloadImpact} />
-            </Section>
-          )}
-          <Section title="Temperature Limits & Failure Modes" icon="🌡️">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <DataRow label="Operating Range" value={drone.tempLimits.operating} />
-              <DataRow label="Battery Optimal" value={drone.tempLimits.batteryOptimal} />
-              <DataRow label="High-Temp Failure" value={drone.tempLimits.highTempFailure} accent="bad" icon="🔥" />
-              <DataRow label="Low-Temp Failure" value={drone.tempLimits.lowTempFailure} accent="bad" icon="❄️" />
-            </div>
-          </Section>
-          <Section title="Battery Performance vs Temperature" icon="🔋">
-            <div className="bg-panelLight/50 rounded-lg p-3 border border-white/5">
-              <DataRow label="Type" value={drone.battery.type} />
-              <DataRow label="Model / Capacity" value={`${drone.battery.model} · ${drone.battery.capacity}`} />
-              <DataRow label="Cycle Life" value={drone.battery.cycleLife} />
-              <p className="text-[11px] text-slate-300 mt-2 border-t border-white/5 pt-2"><span className="text-warn">⚠️ Behavior:</span> {drone.battery.behavior}</p>
-            </div>
-          </Section>
-          <div className="text-[10px] text-slate-500 pt-2 border-t border-white/10 flex items-center gap-1">📄 Source: {drone.source}</div>
-        </div>
-      </div>
-    </div>
-  );
-}
-function FitCard({ fit, compact }) {
-  const c = STATUS_COLOR[fit.status];
-  return (
-    <div className={`rounded-xl border ${compact ? "p-2.5" : "p-3"}`} style={{ borderColor: `${c}55`, background: `${c}0d` }}>
-      <div className="flex items-center justify-between mb-1.5">
-        <h4 className="text-[10px] font-black uppercase tracking-wider" style={{ color: c }}>🎯 Fit for this forecast</h4>
-        <Pill color={c}>{fit.status === "good" ? "SUITABLE" : fit.status === "warn" ? "MARGINAL" : "UNSUITABLE"}</Pill>
-      </div>
-      {fit.checks.map((ch, i) => (
-        <div key={i} className="text-[10px] flex items-start gap-2 py-0.5">
-          <span style={{ color: ch.ok === true ? "#22c55e" : ch.ok === false ? "#ef4444" : "#f59e0b" }}>{ch.ok === true ? "✓" : ch.ok === false ? "✕" : "▲"}</span>
-          <span className="text-slate-300">{ch.text}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-function StatBox({ icon, label, value }) {
-  return (
-    <div className="bg-panelLight rounded-xl p-3 border border-white/5 flex items-center gap-3">
-      <span className="text-lg">{icon}</span>
-      <div><div className="text-[9px] uppercase text-slate-500 tracking-wider">{label}</div><div className="text-[12px] text-white font-bold">{value}</div></div>
-    </div>
-  );
-}
-function Section({ title, icon, children }) {
-  return (
-    <div>
-      <div className="flex items-center gap-2 mb-2 border-b border-accent/20 pb-1"><span className="text-sm">{icon}</span><h4 className="text-[11px] font-black text-accent uppercase tracking-wider">{title}</h4></div>
-      {children}
-    </div>
-  );
-}
-function DataRow({ label, value, accent, icon }) {
-  return (
-    <div className="flex justify-between items-start text-[11px] py-1 border-b border-white/5 last:border-0 gap-2">
-      <span className="text-slate-400 flex items-center gap-1 flex-shrink-0">{icon && <span>{icon}</span>}{label}</span>
-      <span className={`font-mono text-right break-words ${accent === "bad" ? "text-bad" : "text-white"}`}>{value}</span>
-    </div>
-  );
-}
-
-/* ── Map ── */
-function MapResizer({ expanded }) {
-  const map = useMap();
-  useEffect(() => {
-    const ids = [30, 200, 450].map((t) => setTimeout(() => map.invalidateSize(), t));
-    return () => ids.forEach(clearTimeout);
-  }, [expanded, map]);
-  return null;
-}
-
-function FitBounds({ path, fitKey }) {
-  const map = useMap();
-  useEffect(() => {
-    if (path.length > 1) map.fitBounds(L.latLngBounds(path.map((p) => [p.lat, p.lng])), { padding: [50, 50] });
-    else if (path.length === 1) map.setView([path[0].lat, path[0].lng], 11);
-    // Only refit when start/end move or the user presses "Fit" — not while editing waypoints.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [fitKey, map]);
-  return null;
-}
-function MapClicker({ mode, onPick }) {
-  useMapEvents({ click(e) { if (mode) onPick(mode, { lat: round6(e.latlng.lat), lng: round6(e.latlng.lng) }); } });
-  return null;
-}
-
-function MissionMap({ path, waypoints, geoHits, weather, rangeRing, start, end, simPos, simTrail, showZones, showRange,
-  clickMode, onMapPick, onMoveStart, onMoveEnd, onMovePoint, fitKey, coverage, terrain, expanded }) {
-  const strike = terrain?.strike;
-  const strikeLeg = strike ? [path[strike.leg], path[strike.leg + 1]].filter(Boolean).map((p) => [p.lat, p.lng]) : null;
-  const hitIds = useMemo(() => new Map(geoHits.map((h) => [h.area.id, h.severity])), [geoHits]);
-  const mid = path.length ? path[Math.floor(path.length / 2)] : { lat: 22.5, lng: 79.0 };
-  const line = path.map((p) => [p.lat, p.lng]);
-  const ll = (e) => { const p = e.target.getLatLng(); return { lat: round6(p.lat), lng: round6(p.lng) }; };
-  return (
-    <MapContainer center={[22.5, 79.0]} zoom={5} style={{ height: "100%", width: "100%", borderRadius: "12px" }} scrollWheelZoom className="leaflet-dark">
-      <TileLayer attribution="&copy; OpenStreetMap" url="https://tile.openstreetmap.org/{z}/{x}/{y}.png" />
-      <MapClicker mode={clickMode} onPick={onMapPick} />
-      {showZones && CRITICAL_AREAS.map((a) => {
-        const color = a.kind === "red" ? "#ef4444" : a.kind === "yellow" ? "#f59e0b" : "#a855f7";
-        const hit = hitIds.get(a.id);
-        const inside = hit === "bad" || hit === "warn";
-        return (
-          <Circle key={a.id} center={[a.lat, a.lng]} radius={a.radiusM}
-            pathOptions={{ color, fillColor: color, fillOpacity: inside ? 0.3 : 0.12, weight: inside ? 3 : 1.5, dashArray: inside ? null : "5 5" }}>
-            <Popup><strong>{a.name}</strong><br />{a.kind.toUpperCase()} · {(a.radiusM / 1000).toFixed(1)} km{inside ? <><br /><b style={{ color }}>⚠ ROUTE CONFLICT</b></> : null}</Popup>
-          </Circle>
-        );
-      })}
-      {showRange && start && rangeRing > 0 && (
-        <Circle center={[start.lat, start.lng]} radius={rangeRing} pathOptions={{ color: "#38bdf8", fillOpacity: 0.03, weight: 1.5, dashArray: "2 8" }}>
-          <Popup>Round-trip radius on usable battery · {fmtKm(rangeRing)}</Popup>
-        </Circle>
-      )}
-      {weather.rain > 0.5 && (
-        <Circle center={[mid.lat, mid.lng]} radius={weather.rain > 2 ? 40000 : 20000}
-          pathOptions={{ color: "#38bdf8", fillColor: "#38bdf8", fillOpacity: 0.12, weight: 2, dashArray: "8 4" }}>
-          <Popup>Rain cell · {weather.rain} mm/h</Popup>
-        </Circle>
-      )}
-      {line.length > 1 && (
-        <>
-          <Polyline positions={line} pathOptions={{ color: "#22c55e", weight: 9, opacity: 0.18 }} />
-          <Polyline positions={line} pathOptions={{ color: "#22c55e", weight: 3, dashArray: "8 5" }} />
-        </>
-      )}
-      {coverage && (
-        <Rectangle bounds={[[coverage.south, coverage.west], [coverage.north, coverage.east]]}
-          pathOptions={{ color: "#22d3ee", weight: 1.5, dashArray: "6 6", fillOpacity: 0.02 }}>
-          <Popup>3D terrain data coverage<br />{coverage.south.toFixed(2)}–{coverage.north.toFixed(2)}°N · {coverage.west.toFixed(2)}–{coverage.east.toFixed(2)}°E</Popup>
-        </Rectangle>
-      )}
-      {strikeLeg?.length === 2 && <Polyline positions={strikeLeg} pathOptions={{ color: "#ef4444", weight: 5, opacity: 0.85 }} />}
-      {strike && (
-        <Marker position={[strike.lat, strike.lng]} icon={strikeIcon} zIndexOffset={900}>
-          <Popup><b style={{ color: "#ef4444" }}>⚠ Terrain impact</b><br />{strike.from} → {strike.to}<br />Ridge {Math.round(strike.ridge)} m · flight {Math.round(strike.flight)} m AMSL</Popup>
-        </Marker>
-      )}
-      {simTrail.length > 1 && <Polyline positions={simTrail} pathOptions={{ color: "#38bdf8", weight: 4, opacity: 0.9 }} />}
-      {waypoints.map((w) => {
-        const kind = w.source === "detour" ? "detour" : w.locked ? "locked" : "ai";
-        const draggable = w.uid != null;
-        return (
-          <Marker key={w.uid != null ? `u${w.uid}` : `${w.id}-${w.lat}`} position={[w.lat, w.lng]} icon={wpIcon(w.label, kind)} draggable={draggable}
-            eventHandlers={draggable ? { dragend: (e) => onMovePoint(w.uid, ll(e)) } : undefined}>
-            <Popup>
-              <strong style={{ color: kind === "detour" ? "#f59e0b" : "#22c55e" }}>{w.id}</strong> · {kind === "detour" ? "AI detour" : w.locked ? "Pinned (user)" : "AI suggested"}<br />
-              Alt {w.alt} m · {w.action}<br /><span style={{ fontFamily: "monospace" }}>{fmtLL(w)}</span>
-              {draggable && <><br /><i>Drag to move</i></>}
-            </Popup>
-          </Marker>
-        );
-      })}
-      {start && <Marker position={[start.lat, start.lng]} icon={startIcon} draggable eventHandlers={{ dragend: (e) => onMoveStart(ll(e)) }}><Popup>START: {start.name}<br />{fmtLL(start)}</Popup></Marker>}
-      {end && <Marker position={[end.lat, end.lng]} icon={endIcon} draggable eventHandlers={{ dragend: (e) => onMoveEnd(ll(e)) }}><Popup>END: {end.name}<br />{fmtLL(end)}</Popup></Marker>}
-      {simPos && <Marker position={[simPos.lat, simPos.lng]} icon={droneIcon} zIndexOffset={1000} />}
-      <FitBounds path={path} fitKey={fitKey} />
-      <MapResizer expanded={expanded} />
-    </MapContainer>
-  );
-}
-
-/* ── Weather timeline (24 h) ── */
-function WeatherTimeline({ hours, selectedHour, onPick, best }) {
-  return (
-    <div className="h-full flex flex-col">
-      <div className="flex items-center justify-between mb-2">
-        <div className="text-[10px] text-slate-400">24-hour risk forecast for the route midpoint · click a bar to set launch time</div>
-        {best && (
-          <button onClick={() => onPick(best.hour)} className="text-[10px] px-2 py-1 rounded bg-good/15 text-good border border-good/40 font-bold hover:bg-good/25">
-            ★ Best window {pad(best.hour)}:00 · risk {best.risk.score}
-          </button>
-        )}
-      </div>
-      <div className="flex-1 flex items-end gap-[3px] min-h-[120px]">
-        {hours.map((h) => {
-          const c = ratingColorOf(h.risk.rating);
-          const sel = h.hour === selectedHour;
-          return (
-            <button key={h.hour} onClick={() => onPick(h.hour)} title={`${h.hour}:00 · ${h.weather.condition} · ${h.weather.temp}°C · gust ${h.weather.gust} kt · risk ${h.risk.score} (${h.risk.rating})`}
-              className="flex-1 h-full flex flex-col justify-end items-center group">
-              <div className="w-full rounded-t transition-all" style={{ height: `${Math.max(6, h.risk.score)}%`, background: c, opacity: sel ? 1 : 0.55, boxShadow: sel ? `0 0 12px ${c}` : "none", outline: sel ? "1px solid #fff" : "none" }} />
-              <div className={`text-[8px] font-mono mt-1 ${sel ? "text-white" : "text-slate-500"}`}>{pad(h.hour)}</div>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-/* ── Terrain elevation profile ── */
-function TerrainProfile({ analysis, simD, crashed }) {
-  const s = analysis.samples;
-  const total = analysis.totalM || 1;
-  const vals = [];
-  s.forEach((x) => { if (x.ground != null) vals.push(x.ground); if (x.flight != null) vals.push(x.flight); });
-  if (analysis.cruisePlaneAMSL != null) vals.push(analysis.cruisePlaneAMSL);
-  if (!vals.length) return <Empty text="Route is outside terrain data coverage." />;
-  let lo = Math.min(...vals), hi = Math.max(...vals);
-  const padV = (hi - lo) * 0.12 + 20; lo -= padV; hi += padV;
-  const W = 1000, H = 160;
-  const X = (d) => (d / total) * W;
-  const Y = (v) => H - ((v - lo) / (hi - lo)) * H;
-  const groundPts = s.map((x) => `${X(x.d).toFixed(1)},${Y(x.ground ?? lo).toFixed(1)}`).join(" ");
-  const colorOf = (c) => (c == null ? "#64748b" : c < 0 ? "#ef4444" : c < analysis.minClearM ? "#f59e0b" : "#22c55e");
-  const noDataRuns = [];
-  s.forEach((x, i) => { if (x.ground == null) { const last = noDataRuns[noDataRuns.length - 1]; if (last && last.end === i - 1) last.end = i; else noDataRuns.push({ start: i, end: i }); } });
-  return (
-    <div className="relative w-full h-full">
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="w-full h-full">
-        <defs>
-          <linearGradient id="dmaGround" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#a16207" stopOpacity="0.85" /><stop offset="100%" stopColor="#14532d" stopOpacity="0.35" />
-          </linearGradient>
-        </defs>
-        <polygon points={`0,${H} ${groundPts} ${W},${H}`} fill="url(#dmaGround)" />
-        <polyline points={groundPts} fill="none" stroke="#fbbf24" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
-        {noDataRuns.map((r, i) => (
-          <rect key={i} x={X(s[r.start].d)} y={0} width={Math.max(2, X(s[r.end].d) - X(s[r.start].d))} height={H} fill="#64748b" opacity="0.15" />
-        ))}
-        {analysis.cruisePlaneAMSL != null && (
-          <line x1={0} x2={W} y1={Y(analysis.cruisePlaneAMSL)} y2={Y(analysis.cruisePlaneAMSL)} stroke="#22d3ee" strokeDasharray="6 5" strokeWidth="1" vectorEffect="non-scaling-stroke" opacity="0.6" />
-        )}
-        {analysis.points.map((p) => (
-          <line key={p.index} x1={X(p.d)} x2={X(p.d)} y1={0} y2={H} stroke="#ffffff" strokeOpacity="0.12" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" />
-        ))}
-        {s.map((x, i) => {
-          if (i === 0 || x.flight == null || s[i - 1].flight == null) return null;
-          return <line key={i} x1={X(s[i - 1].d)} y1={Y(s[i - 1].flight)} x2={X(x.d)} y2={Y(x.flight)} stroke={colorOf(x.clear)} strokeWidth="2.5" vectorEffect="non-scaling-stroke" />;
-        })}
-        {analysis.strike && (
-          <>
-            <line x1={X(analysis.strike.d)} x2={X(analysis.strike.d)} y1={0} y2={H} stroke="#ef4444" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
-            <circle cx={X(analysis.strike.d)} cy={Y(analysis.strike.ground)} r="6" fill="#ef4444" />
-          </>
-        )}
-        {simD > 0 && <line x1={X(simD)} x2={X(simD)} y1={0} y2={H} stroke={crashed ? "#ef4444" : "#38bdf8"} strokeWidth="2" vectorEffect="non-scaling-stroke" />}
-      </svg>
-      <div className="absolute top-0 left-1 text-[9px] font-mono text-slate-400">{Math.round(hi)} m</div>
-      <div className="absolute bottom-0 left-1 text-[9px] font-mono text-slate-400">{Math.round(lo)} m</div>
-      {analysis.points.filter((p) => p.index > 0 && p.index < analysis.points.length - 1).map((p) => (
-        <div key={p.index} className="absolute top-0 text-[8px] font-mono text-slate-400 -translate-x-1/2" style={{ left: `${(p.d / total) * 100}%` }}>{p.index}</div>
-      ))}
-      {analysis.strike && (
-        <div className="absolute top-3 text-[9px] font-mono text-red-300 bg-red-950/80 border border-red-500/50 rounded px-1.5 -translate-x-1/2 whitespace-nowrap"
-          style={{ left: `${Math.min(88, Math.max(12, (analysis.strike.d / total) * 100))}%` }}>
-          ⚠ IMPACT @ {Math.round(analysis.strike.ground)} m
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ═══════════════════════════════════════════════════════════════════════════
-   MAIN PAGE
-   ═══════════════════════════════════════════════════════════════════════════ */
-const siteOf = (id) => launchSites.find((s, i) => `L${i + 1}` === id);
-const siteLL = (i) => (launchSites[i] ? { lat: launchSites[i].lat, lng: launchSites[i].lng } : { lat: 32.7, lng: 74.86 });
-
+/* ═══ MAIN COMPONENT ═══════════════════════════════════════════════════════ */
 export default function MissionPlanner() {
-  const initial = useRef(new Date()).current;
-  const defaultDate = `${initial.getFullYear()}-${pad(initial.getMonth() + 1)}-${pad(initial.getDate())}`;
-  const defaultTime = `${pad(initial.getHours())}:${pad(initial.getMinutes())}`;
+  const location = useLocation();
+  const navigate = useNavigate();
 
-  const [missionTypeId, setMissionTypeId] = useState(MISSION_TYPES.some((m) => m.id === "SURV") ? "SURV" : MISSION_TYPES[0]?.id);
-  const [droneId, setDroneId] = useState(ALL_PLATFORMS.some((p) => p.id === "P1") ? "P1" : ALL_PLATFORMS[0]?.id);
-  const [djiModal, setDjiModal] = useState(null);
-  const [payloadKg, setPayloadKg] = useState(2.0);
-  const [altitudeM, setAltitudeM] = useState(400);
-  const [startId, setStartId] = useState("L1");
-  const [endId, setEndId] = useState(launchSites.length > 1 ? "L2" : "L1");
-  const [customStart, setCustomStart] = useState(() => siteLL(0));
-  const [customEnd, setCustomEnd] = useState(() => siteLL(1));
-  const [missionDate, setMissionDate] = useState(defaultDate);
-  const [missionTime, setMissionTime] = useState(defaultTime);
-  const [userPoints, setUserPoints] = useState([]); // { uid, lat, lng, alt, action, locked, source: "ai"|"user"|"detour" }
-  const [autoReplan, setAutoReplan] = useState(true);
-  const [terrainBypass, setTerrainBypass] = useState(true);
-  const [clickMode, setClickMode] = useState(null); // "start" | "end" | "wp" | null
-  const [newPt, setNewPt] = useState({ lat: "", lng: "" });
-  const [fitNonce, setFitNonce] = useState(0);
-  const [checks, setChecks] = useState(() => CHECKLIST.map(() => false));
-  const [tab, setTab] = useState("analysis");
-  const [showZones, setShowZones] = useState(true);
-  const [showRange, setShowRange] = useState(true);
-  const [clock, setClock] = useState(initial);
-  const [toast, setToast] = useState(null);
-  const [saved, setSaved] = useState(() => { try { return JSON.parse(localStorage.getItem(SAVE_KEY) || "[]"); } catch { return []; } });
-  const [simFrac, setSimFrac] = useState(0);
-  const [playing, setPlaying] = useState(false);
-  const [simSpeed, setSimSpeed] = useState(60);
-  const [view, setView] = useState("2d"); // "2d" | "3d"
-  const [mapExpanded, setMapExpanded] = useState(false);
-  const [showStrip, setShowStrip] = useState(true);
-  const [altRef, setAltRef] = useState("takeoff"); // "takeoff" | "terrain"
-  const [minClearM, setMinClearM] = useState(60);
-  const [crashed, setCrashed] = useState(false);
-  const fileRef = useRef(null);
-  const terrainInfo = useTerrainData();
+  // Hydrate draft passed from PlanPage (Router state first, then localStorage)
+  const initialDraft = useMemo(() => {
+    const fromState = location.state?.planDraft;
+    if (fromState?.params) return fromState;
+    try {
+      const raw = localStorage.getItem(DRAFT_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed?.params) return parsed;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }, [location.state]);
+
+  const dp = initialDraft?.params || {};
+  const defaultStart = launchSites?.[0]?.id || "CUSTOM";
+  const defaultEnd = launchSites?.[1]?.id || launchSites?.[0]?.id || "CUSTOM";
+  const defaultDrone = ALL_PLATFORMS?.[0]?.id || "P1";
+  const defaultMission = MISSION_TYPES?.[0]?.id || "RECON";
+
+  // Must stay declared BEFORE userPoints state initializer (avoids TDZ)
   const uidRef = useRef(1);
+  const nextUid = () => `u_${uidRef.current++}`;
 
-  const mission = MISSION_TYPES.find((m) => m.id === missionTypeId) || MISSION_TYPES[0];
-  const drone = ALL_PLATFORMS.find((p) => p.id === droneId) || ALL_PLATFORMS[0];
-  const effPayload = drone.isDJI ? 0 : Math.min(payloadKg, drone.payload);
+  /* ── Planning parameters ── */
+  const [missionTypeId, setMissionTypeId] = useState(dp.missionTypeId || defaultMission);
+  const [droneId, setDroneId] = useState(dp.droneId || defaultDrone);
+  const [payloadKg, setPayloadKg] = useState(dp.payloadKg ?? 1);
+  const [altitudeM, setAltitudeM] = useState(dp.altitudeM ?? 120);
+  const [altRef, setAltRef] = useState(dp.altRef || "AGL");
+  const [startId, setStartId] = useState(dp.startId || defaultStart);
+  const [endId, setEndId] = useState(dp.endId || defaultEnd);
+  const [customStart, setCustomStart] = useState(dp.customStart || { lat: 32.7266, lng: 74.8570, name: "Custom Start" });
+  const [customEnd, setCustomEnd] = useState(dp.customEnd || { lat: 32.8150, lng: 74.9450, name: "Custom End" });
+  const [missionDate, setMissionDate] = useState(dp.missionDate || new Date().toISOString().slice(0, 10));
+  const [missionTime, setMissionTime] = useState(dp.missionTime || "09:30");
+
+  const [autoReplan, setAutoReplan] = useState(dp.autoReplan ?? true);
+  const [terrainBypass, setTerrainBypass] = useState(dp.terrainBypass ?? true);
+  const [minClearM, setMinClearM] = useState(dp.minClearM ?? 60);
+  const [routeProfile, setRouteProfile] = useState(dp.routeProfile || "shortest");
+  const [lightMode, setLightMode] = useState(dp.lightMode || "auto");
+  const [camMode, setCamMode] = useState(dp.camMode || "auto");
+  const [targetGsd, setTargetGsd] = useState(dp.targetGsd ?? 4.0);
+
+  const [userPoints, setUserPoints] = useState(() => {
+    const src = initialDraft?.userPoints;
+    if (Array.isArray(src) && src.length) {
+      return src.map((p) => ({
+        uid: nextUid(),
+        lat: p.lat,
+        lng: p.lng,
+        alt: p.alt,
+        action: p.action || "Waypoint",
+        locked: !!p.locked,
+        source: p.source || "ai",
+        kind: p.kind,
+        role: p.role,
+        why: p.why,
+        ifRemoved: p.ifRemoved,
+        deviationM: p.deviationM,
+        deviationDir: p.deviationDir,
+      }));
+    }
+    return [];
+  });
+
+  const [checks, setChecks] = useState(() => (initialDraft?.checks && typeof initialDraft.checks === "object" ? initialDraft.checks : {}));
+
+  /* ── Weather state ── */
+  const [weatherPresetId, setWeatherPresetId] = useState("clear");
+  const [weather, setWeather] = useState(WEATHER_PRESETS[0]);
+  const [weatherSrc, setWeatherSrc] = useState("Preset");
+  const [hourly24, setHourly24] = useState([]);
+
+  /* ── UI & Workspace state ── */
+  const [leftOpen, setLeftOpen] = useState(!initialDraft);
+  const [view, setView] = useState("2d");
+  const [mapLayer, setMapLayer] = useState("sat");
+  const [addMode, setAddMode] = useState(false);
+  const [camFeedOpen, setCamFeedOpen] = useState(true);
+  const [hudExpanded, setHudExpanded] = useState(true);
+  const [showProfileChart, setShowProfileChart] = useState(true);
+  const [selectedWpId, setSelectedWpId] = useState(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [routesModalOpen, setRoutesModalOpen] = useState(false);
+  const [compareTab, setCompareTab] = useState("routes");
+  const [compareDomain, setCompareDomain] = useState("overview");
+  const [compareFilter, setCompareFilter] = useState("all");
+  const [platformClass, setPlatformClass] = useState(dp.platformClass || "quad");
+  const [ewMode, setEwMode] = useState(dp.ewMode || "permissive");
+  const [briefOpen, setBriefOpen] = useState(false);
+  const [savedOpen, setSavedOpen] = useState(false);
+  const [savedMissions, setSavedMissions] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(SAVE_KEY) || "[]"); } catch { return []; }
+  });
+  const [saveName, setSaveName] = useState("");
+  const [toast, setToast] = useState(null);
+
+  /* ── Simulation state (4×–60× playback) ── */
+  const [playing, setPlaying] = useState(false);
+  const [simFrac, setSimFrac] = useState(0);
+  const [simSpeed, setSimSpeed] = useState(15);
+
+  const mapRef = useRef(null);
+  const showToast = useCallback((msg, tone = "info") => {
+    setToast({ msg, tone });
+    setTimeout(() => setToast((t) => (t?.msg === msg ? null : t)), 3200);
+  }, []);
+
+  /* ── Resolve Start / End / Drone / Mission / Time ── */
+  const missionType = useMemo(() => MISSION_TYPES.find((m) => m.id === missionTypeId) || MISSION_TYPES[0], [missionTypeId]);
+  const drone = useMemo(() => ALL_PLATFORMS.find((p) => p.id === droneId) || ALL_PLATFORMS[0], [droneId]);
+  const wLimit = useMemo(() => windLimitKt(drone), [drone]);
 
   const start = useMemo(() => {
-    if (startId === "CUSTOM") return validLL(customStart) ? { name: "Custom start", ...customStart } : null;
-    return siteOf(startId) || null;
+    if (startId === "CUSTOM") return validLL(customStart) ? { ...customStart, name: customStart.name || "Custom Start" } : null;
+    return launchSites.find((s) => s.id === startId) || launchSites[0] || null;
   }, [startId, customStart]);
+
   const end = useMemo(() => {
-    if (endId === "CUSTOM") return validLL(customEnd) ? { name: "Custom end", ...customEnd } : null;
-    return siteOf(endId) || null;
+    if (endId === "CUSTOM") return validLL(customEnd) ? { ...customEnd, name: customEnd.name || "Custom End" } : null;
+    return launchSites.find((s) => s.id === endId) || launchSites[1] || launchSites[0] || null;
   }, [endId, customEnd]);
 
-  useEffect(() => { const id = setInterval(() => setClock(new Date()), 1000); return () => clearInterval(id); }, []);
-  useEffect(() => { if (!toast) return; const id = setTimeout(() => setToast(null), 2600); return () => clearTimeout(id); }, [toast]);
-  const notify = useCallback((text, tone = "good") => setToast({ text, tone }), []);
-
-  useEffect(() => { if (drone) setAltitudeM((a) => Math.min(a, drone.maxAlt)); }, [drone]);
-
-  const payloadOK = drone.isDJI || payloadKg <= drone.payload;
-  const altOK = altitudeM <= drone.maxAlt;
-
   const missionWhen = useMemo(() => {
-    const d = new Date(`${missionDate}T${missionTime || "00:00"}:00`);
-    return isNaN(d) ? new Date() : d;
+    const d = new Date(`${missionDate}T${missionTime || "09:30"}:00`);
+    return isNaN(d.getTime()) ? new Date() : d;
   }, [missionDate, missionTime]);
 
-  const midPt = useMemo(() => (start && end ? { lat: (start.lat + end.lat) / 2, lng: (start.lng + end.lng) / 2 } : start || end || { lat: 22.5, lng: 79.0 }), [start, end]);
-  const weather = useMemo(() => weatherAt(midPt.lat, midPt.lng, missionWhen), [midPt, missionWhen]);
-  const wRisk = useMemo(() => weatherRisk(weather, missionTypeId), [weather, missionTypeId]);
-  const ratingColor = ratingColorOf(wRisk.rating);
-  const fit = drone.isDJI ? djiFit(drone.dji, weather) : null;
+  const solarElev = useMemo(() => solarElevDeg(missionWhen, start?.lat ?? 32.73, start?.lng ?? 74.86), [missionWhen, start]);
+  const isNight = lightMode === "night" || (lightMode === "auto" && solarElev < 3);
 
-  const hours = useMemo(() => {
-    const base = new Date(missionWhen); base.setMinutes(0, 0, 0);
-    return Array.from({ length: 24 }, (_, h) => {
-      const t = new Date(base); t.setHours(h);
-      const w = weatherAt(midPt.lat, midPt.lng, t);
-      return { hour: h, weather: w, risk: weatherRisk(w, missionTypeId) };
+  const camInfo = useMemo(() => {
+    const camKey = camMode === "auto" ? (isNight ? "thermal" : "day") : camMode;
+    return { camKey, cam: CAMERAS[camKey] || CAMERAS.day };
+  }, [camMode, isNight]);
+
+  const activeProfile = PROFILES[routeProfile] || PROFILES.shortest;
+  const planAlt = useMemo(() => {
+    if (activeProfile.camera) {
+      const ideal = altForGsd(camInfo.cam, targetGsd);
+      return Math.max(40, Math.min(drone?.maxAlt || 500, ideal));
+    }
+    return Math.max(20, Math.min(drone?.maxAlt || 500, Number(altitudeM) || 120));
+  }, [activeProfile, camInfo, targetGsd, altitudeM, drone]);
+
+  const profMinClear = Math.round(minClearM * (activeProfile.clearMul || 1));
+
+  /* ── Terrain dataset ── */
+  const terrainState = useTerrainData();
+  const terrainReady = !!(terrainState?.ready || terrainState?.loaded || (start && elevationAt(start.lat, start.lng) != null));
+  const terrainBounds = terrainState?.bounds || null;
+
+  /* ── Live Weather fetch (Open-Meteo) ── */
+  const fetchLiveWeather = useCallback(async () => {
+    if (!start) return;
+    try {
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${start.lat}&longitude=${start.lng}&hourly=temperature_2m,wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation,visibility,cloud_cover&wind_speed_unit=kn&forecast_days=2&timezone=auto`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("Weather unavailable");
+      const data = await res.json();
+      const H = data.hourly;
+      if (!H?.time?.length) throw new Error("Empty forecast");
+      const targetIso = `${missionDate}T${String(missionWhen.getHours()).padStart(2, "0")}:00`;
+      let idx = H.time.findIndex((t) => t === targetIso);
+      if (idx < 0) idx = 0;
+      const cloud = H.cloud_cover?.[idx] ?? 20;
+      const rain = H.precipitation?.[idx] ?? 0;
+      const visKm = Math.min(20, Math.max(0.5, (H.visibility?.[idx] ?? 12000) / 1000));
+      setWeather({
+        id: "live",
+        name: "Live Forecast",
+        temp: Math.round((H.temperature_2m?.[idx] ?? 20) * 10) / 10,
+        wind: Math.round(H.wind_speed_10m?.[idx] ?? 8),
+        gust: Math.round(H.wind_gusts_10m?.[idx] ?? 12),
+        windDir: Math.round(H.wind_direction_10m?.[idx] ?? 270),
+        rain: Math.round(rain * 10) / 10,
+        vis: Math.round(visKm * 10) / 10,
+        cloud: Math.round(cloud),
+        cloudBaseM: rain > 1 ? 450 : cloud > 80 ? 700 : cloud > 50 ? 1300 : 2400,
+      });
+      setWeatherSrc("Live (Open-Meteo)");
+      const slots = H.time.slice(0, 24).map((t, i) => {
+        const w = H.wind_speed_10m?.[i] ?? 8;
+        const g = H.wind_gusts_10m?.[i] ?? 12;
+        const r = H.precipitation?.[i] ?? 0;
+        const v = (H.visibility?.[i] ?? 12000) / 1000;
+        const score = (g > wLimit.kt || r > 3 || v < 2) ? "bad" : (w > wLimit.kt * 0.75 || r > 0.5 || v < 5) ? "warn" : "good";
+        return { time: t.slice(11, 16), hour: t.slice(11, 13), wind: Math.round(w), rain: r, score };
+      });
+      setHourly24(slots);
+      showToast("Updated live weather forecast", "good");
+    } catch {
+      setWeatherSrc("Preset (offline)");
+      showToast("Live weather unreachable — using preset", "warn");
+    }
+  }, [start, missionDate, missionWhen, wLimit.kt, showToast]);
+
+  /* ── Scaled Critical Areas for active route profile ── */
+  const scaledAreas = useMemo(() => {
+    const s = activeProfile.zoneScale || 1;
+    return CRITICAL_AREAS.map((a) => ({ ...a, radiusM: Math.round(a.radiusM * s) }));
+  }, [activeProfile.zoneScale]);
+
+  /* ── Route optimization & path build ── */
+  const launchElevEst = useMemo(() => {
+    if (!start) return 300;
+    const e = elevationAt(start.lat, start.lng);
+    return e != null ? e : 300;
+  }, [start, terrainReady]);
+
+  const optimized = useMemo(() => {
+    if (!autoReplan) {
+      const labeled = userPoints.map((p, idx) => ({
+        ...p,
+        id: p.source === "detour" ? `AV${idx + 1}` : `WP${idx + 1}`,
+        label: p.source === "detour" ? (p.kind === "terrain" ? "⛰" : "↷") : String(idx + 1),
+        alt: p.alt ?? planAlt,
+      }));
+      return { waypoints: labeled, log: [{ level: "info", text: "Auto re-plan paused — using manual waypoint order" }], savedM: 0 };
+    }
+    return optimizeRoute({
+      start,
+      end,
+      points: userPoints,
+      areas: scaledAreas,
+      altitudeM: planAlt,
+      missionTypeId,
+      zoneScale: activeProfile.zoneScale || 1,
+      terrainOpts: { enabled: terrainBypass && terrainReady, minClearM: profMinClear, launchElev: launchElevEst },
     });
-  }, [missionWhen, midPt, missionTypeId]);
-  const bestWindow = useMemo(() => hours.reduce((b, h) => (!b || h.risk.score < b.risk.score ? h : b), null), [hours]);
+  }, [autoReplan, userPoints, start, end, scaledAreas, planAlt, missionTypeId, activeProfile.zoneScale, terrainBypass, terrainReady, profMinClear, launchElevEst]);
 
-  /* terrain-aware planning: only in "above take-off" mode with a heightmap loaded */
-  const terrainOpts = useMemo(() => {
-    const enabled = terrainBypass && altRef === "takeoff" && !!terrainInfo.heightmap && !!start;
-    return { enabled, minClearM, launchElev: enabled ? elevationAt(start.lat, start.lng) ?? 0 : 0 };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [terrainBypass, altRef, minClearM, terrainInfo.ready, terrainInfo.heightmap, start]);
-
-  /* ── AI plan: re-computed automatically whenever points / route / zones change ── */
-  const plan = useMemo(() => {
-    if (autoReplan) return optimizeRoute({ start, end, points: userPoints, areas: CRITICAL_AREAS, altitudeM, missionTypeId, terrainOpts });
-    let wp = 0;
-    return {
-      waypoints: userPoints.map((p) => (p.source === "detour" ? { ...p, id: `AV${p.uid}`, label: "↷" } : { ...p, id: `WP${++wp}`, label: String(wp) })),
-      log: [{ level: "info", text: "Auto re-plan is off — showing your order exactly. Press AI Re-plan to optimise." }],
-      savedM: 0,
-    };
-  }, [autoReplan, start, end, userPoints, altitudeM, missionTypeId, terrainOpts]);
-  const waypoints = plan.waypoints;
-
-  const path = useMemo(() => buildPath(start, waypoints, end, altitudeM), [start, end, waypoints, altitudeM]);
+  const path = useMemo(() => buildPath(start, optimized.waypoints, end, planAlt), [start, optimized.waypoints, end, planAlt]);
   const legs = useMemo(() => legDistances(path), [path]);
   const distanceM = legs.length ? legs[legs.length - 1].cumM : 0;
-  const sameSite = !!start && !!end && haversine(start, end) < 50 && waypoints.length === 0;
 
-  const geoHits = useMemo(() => geofenceCheck(path, CRITICAL_AREAS), [path]);
-  const geoBad = geoHits.filter((h) => h.severity === "bad");
-  const geoWarn = geoHits.filter((h) => h.severity === "warn");
-  const geoNear = geoHits.filter((h) => h.severity === "near");
-
-  const energy = useMemo(() => energyModel({ drone, payloadKg: effPayload, weather, distanceM, altitudeM, waypoints }), [drone, effPayload, weather, distanceM, altitudeM, waypoints]);
-  /* ── terrain collision analysis (heightmap) ── */
-  const terrain = useMemo(
-    () => analyzeTerrain({ path, altitudeM, altRef, minClearM }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [path, altitudeM, altRef, minClearM, terrainInfo.ready, terrainInfo.heightmap]
-  );
-  const outOfCoverage = terrainInfo.heightmap ? userPoints.filter((p) => !inCoverage(p.lat, p.lng)).length : 0;
-  const terrainLow = terrain.minClear != null && terrain.minClear >= 0 && terrain.minClear < minClearM;
-
-  const routeRisk = Math.min(100, Math.round((terrain.strike ? 45 : terrainLow ? 12 : 0) + geoBad.length * 35 + geoWarn.length * 15 + geoNear.length * 4 + Math.max(0, energy.usage - 0.6) * 60 + wRisk.score * 0.3));
-  const routeRiskColor = routeRisk < 40 ? "#22c55e" : routeRisk < 65 ? "#f59e0b" : "#ef4444";
-
-  const aiLog = useMemo(() => {
-    const extra = [];
-    if (energy.status === "bad") extra.push({ level: "bad", text: `Battery short by ${fmtMin(-energy.marginMin)} min — remove points, lower altitude or pick a longer-endurance platform` });
-    else if (energy.status === "warn") extra.push({ level: "warn", text: `Battery margin thin (${fmtMin(energy.marginMin)} min)` });
-    if (geoBad.length && autoReplan) extra.push({ level: "bad", text: "Start, end or a pinned point sits inside a restricted zone — the planner can't route around it" });
-    if (terrain.strike) {
-      const need = terrain.fix.maxNeeded;
-      extra.push({ level: "bad", text: `Terrain impact on ${terrain.strike.from}→${terrain.strike.to}: ridge ${Math.round(terrain.strike.ridge)} m vs flight ${Math.round(terrain.strike.flight)} m AMSL` });
-      extra.push(need > drone.maxAlt
-        ? { level: "bad", text: `Needs ${need} m above take-off — over the ${drone.maxAlt} m ceiling. Move waypoints around the ridge.` }
-        : { level: "info", text: `Fix: raise to ≥ ${need} m above take-off (Terrain tab → Auto-raise) or switch to terrain-follow` });
-    } else if (terrainLow) {
-      extra.push({ level: "warn", text: `Lowest terrain clearance ${Math.round(terrain.minClear)} m (< ${minClearM} m required)` });
-    } else if (terrain.available && terrain.minClear != null) {
-      extra.push({ level: "good", text: `Terrain clear — minimum clearance ${Math.round(terrain.minClear)} m` });
+  /* ── Terrain Analysis ── */
+  const terrain = useMemo(() => {
+    if (!path.length || !terrainReady) {
+      return { available: false, launchElev: launchElevEst, samples: [], minClearM: null, strike: null };
     }
-    terrain.warnings.forEach((w) => extra.push({ level: "warn", text: w }));
-    return [...plan.log, ...extra];
-  }, [plan.log, energy, geoBad.length, autoReplan, terrain, terrainLow, minClearM, drone.maxAlt]);
+    try {
+      const a = analyzeTerrain(path, { altitudeM: planAlt, altRef, minClearM: profMinClear });
+      return a || { available: false, launchElev: launchElevEst, samples: [], minClearM: null, strike: null };
+    } catch {
+      return { available: false, launchElev: launchElevEst, samples: [], minClearM: null, strike: null };
+    }
+  }, [path, terrainReady, planAlt, altRef, profMinClear, launchElevEst]);
 
-  const checksDone = checks.filter(Boolean).length;
+  /* ── Geofence, Wind, Energy & Readiness ── */
+  const geofence = useMemo(() => geofenceCheck(path, CRITICAL_AREAS), [path]);
+
+  const baseCruiseKmh = useMemo(() => {
+    const endur = drone?.endurance_sea || 35;
+    const rng = drone?.range_sea || 20;
+    return Math.max(18, Math.min(85, (rng / (endur / 60)) || 42));
+  }, [drone]);
+
+  const legWindList = useMemo(() => legWinds(path, weather, baseCruiseKmh), [path, weather, baseCruiseKmh]);
+
+  const energy = useMemo(() => computeEnergy({
+    drone,
+    payloadKg: drone?.isDJI ? 0 : payloadKg,
+    altitudeM: planAlt,
+    distanceM,
+    weather,
+    legWindList,
+    launchElevM: terrain.launchElev ?? launchElevEst,
+  }), [drone, payloadKg, planAlt, distanceM, weather, legWindList, terrain.launchElev, launchElevEst]);
 
   const readiness = useMemo(() => {
-    const blockers = [], warnings = [];
-    if (!start || !end) blockers.push("Start / end coordinates invalid");
-    if (!payloadOK) blockers.push("Payload exceeds platform limit");
-    if (!altOK) blockers.push("Altitude above platform ceiling");
-    if (sameSite) blockers.push("Start and end are the same point");
-    if (wRisk.rating === "NO-GO") blockers.push("Weather unsafe");
-    else if (wRisk.rating === "HIGH") warnings.push("High weather risk");
-    if (fit?.status === "bad") blockers.push(`${drone.name} outside its limits`);
-    else if (fit?.status === "warn") warnings.push(`${drone.name} marginal in this weather`);
-    geoBad.forEach((h) => blockers.push(`Route enters ${h.area.name}`));
-    geoWarn.forEach((h) => warnings.push(`Route enters caution zone ${h.area.name}`));
-    if (terrain.strike) blockers.push(`Terrain impact ${terrain.strike.from}→${terrain.strike.to} (${Math.round(terrain.strike.ridge)} m ridge)`);
-    else if (terrainLow) warnings.push(`Low terrain clearance (${Math.round(terrain.minClear)} m)`);
-    if (outOfCoverage) warnings.push(`${outOfCoverage} waypoint${outOfCoverage > 1 ? "s" : ""} outside terrain data`);
-    if (energy.status === "bad") blockers.push(`Battery short by ${fmtMin(-energy.marginMin)} min`);
-    else if (energy.status === "warn") warnings.push("Thin battery margin");
-    if (checksDone < CHECKLIST.length) warnings.push(`${CHECKLIST.length - checksDone} pre-flight checks pending`);
-    const score = Math.max(0, Math.min(100, 100 - blockers.length * 30 - warnings.length * 7 - Math.round(wRisk.score * 0.2)));
-    const status = blockers.length ? "NO-GO" : warnings.length ? "CAUTION" : "GO";
-    return { blockers, warnings, score, status };
-  }, [start, end, payloadOK, altOK, sameSite, wRisk, fit, drone.name, geoBad, geoWarn, energy, checksDone, terrain, terrainLow, outOfCoverage]);
+    const reasons = [];
+    let verdict = "GO";
+    const bump = (lvl) => {
+      if (lvl === "NO-GO") verdict = "NO-GO";
+      else if (lvl === "CAUTION" && verdict === "GO") verdict = "CAUTION";
+    };
 
-  const missionId = useMemo(() => {
-    const key = `${missionTypeId}${droneId}${start ? fmtLL(start) : ""}${end ? fmtLL(end) : ""}`;
-    return `DMA-${missionDate.replace(/-/g, "")}-${String(Math.floor(hash(key) * 9000 + 1000))}`;
-  }, [missionDate, missionTypeId, droneId, start, end]);
+    if (!start || !end) { bump("NO-GO"); reasons.push({ level: "bad", text: "Set both launch and landing points" }); }
+    if (terrain.strike) { bump("NO-GO"); reasons.push({ level: "bad", text: `Terrain impact predicted at ${fmtKm(terrain.strike.distM || 0)}` }); }
+    else if (terrain.available && terrain.minClearM != null && terrain.minClearM < profMinClear) {
+      bump("CAUTION");
+      reasons.push({ level: "warn", text: `Min terrain clearance ${Math.round(terrain.minClearM)} m (< ${profMinClear} m target)` });
+    }
+    const redHits = geofence.filter((g) => g.severity === "bad");
+    const warnHits = geofence.filter((g) => g.severity === "warn");
+    if (redHits.length) { bump("NO-GO"); reasons.push({ level: "bad", text: `Crosses ${redHits.length} no-fly zone(s): ${redHits.map((h) => h.area.name).join(", ")}` }); }
+    if (warnHits.length) { bump("CAUTION"); reasons.push({ level: "warn", text: `Enters caution zone: ${warnHits.map((h) => h.area.name).join(", ")}` }); }
 
-  /* ── waypoint editing ── */
-  const newPoint = useCallback((p) => ({ uid: uidRef.current++, alt: altitudeM, action: defaultAction(missionTypeId), locked: false, source: "user", ...p }), [altitudeM, missionTypeId]);
-  const updatePoint = (uid, patch) => setUserPoints((ps) => ps.map((p) => (p.uid === uid ? { ...p, ...patch } : p)));
-  const removePoint = (uid) => setUserPoints((ps) => ps.filter((p) => p.uid !== uid));
-  const movePoint = (uid, dir) => setUserPoints((ps) => {
-    const i = ps.findIndex((p) => p.uid === uid), j = i + dir;
-    if (i < 0 || j < 0 || j >= ps.length) return ps;
-    const n = ps.slice(); [n[i], n[j]] = [n[j], n[i]]; return n;
-  });
-  const addPoint = (ll) => setUserPoints((ps) => [...ps, newPoint({ ...ll, locked: true, source: "user" })]);
-  const pinDetour = (w) => { setUserPoints((ps) => [...ps, newPoint({ lat: round6(w.lat), lng: round6(w.lng), alt: w.alt, action: "Waypoint", locked: true, source: "user" })]); notify("Detour pinned as your waypoint"); };
+    if (energy.battRemainPct < 10) { bump("NO-GO"); reasons.push({ level: "bad", text: `Insufficient battery (${Math.round(energy.battRemainPct)}% left)` }); }
+    else if (energy.battRemainPct < BINGO_PCT) { bump("CAUTION"); reasons.push({ level: "warn", text: `Arrives below ${BINGO_PCT}% Bingo reserve (${Math.round(energy.battRemainPct)}% left)` }); }
 
-  const addManual = () => {
-    const lat = parseFloat(newPt.lat), lng = parseFloat(newPt.lng);
-    if (!validLL({ lat, lng })) { notify("Enter a valid lat (−90…90) and lng (−180…180)", "bad"); return; }
-    addPoint({ lat, lng });
-    setNewPt({ lat: "", lng: "" });
-    notify(autoReplan ? "Point added — AI re-planned the route" : "Point added");
-  };
+    if (weather.gust > wLimit.kt) { bump("NO-GO"); reasons.push({ level: "bad", text: `Gusts ${weather.gust} kt exceed ${drone.name} limit (${wLimit.kt} kt)` }); }
+    else if (weather.wind > wLimit.kt * 0.75) { bump("CAUTION"); reasons.push({ level: "warn", text: `Strong wind ${weather.wind} kt (limit ${wLimit.kt} kt)` }); }
 
-  const onMapPick = useCallback((mode, ll) => {
-    if (mode === "start") { setStartId("CUSTOM"); setCustomStart(ll); setClickMode(null); setFitNonce((n) => n + 1); notify("Start set from map"); }
-    else if (mode === "end") { setEndId("CUSTOM"); setCustomEnd(ll); setClickMode(null); setFitNonce((n) => n + 1); notify("End set from map"); }
-    else if (mode === "wp") { setUserPoints((ps) => [...ps, newPoint({ ...ll, locked: true, source: "user" })]); }
-  }, [newPoint, notify]);
+    const cruiseTemp = tempAtElevation(weather.temp, (terrain.launchElev ?? launchElevEst) + planAlt, terrain.launchElev ?? launchElevEst);
+    const cruiseIce = normalizeIcing(snowIcingStatus(cruiseTemp, weather), cruiseTemp, weather);
+    if (cruiseIce.level === "bad") { bump("NO-GO"); reasons.push({ level: "bad", text: `Icing / snow hazard at cruise (${cruiseTemp.toFixed(1)}°C)` }); }
+    else if (cruiseIce.level === "warn") { bump("CAUTION"); reasons.push({ level: "warn", text: `Near-freezing at cruise (${cruiseTemp.toFixed(1)}°C)` }); }
 
-  /* ── AI generate / re-plan ── */
-  const aiGenerate = useCallback(() => {
-    if (!start || !end) { notify("Set valid start and end first", "bad"); return; }
-    let pts = null, via = "planner";
-    try {
-      const r = suggestWaypoints({ start, end, altitudeM, missionTypeId, droneId, payloadKg: effPayload });
-      if (r?.waypoints?.length) pts = r.waypoints;
-    } catch { /* fall back below */ }
-    if (!pts) { pts = patternWaypoints(start, end, missionTypeId, altitudeM); via = "built-in pattern"; }
-    setUserPoints((ps) => [
-      ...ps.filter((p) => p.locked),
-      ...pts.map((w) => newPoint({ lat: w.lat, lng: w.lng, alt: w.alt ?? altitudeM, action: w.action || defaultAction(missionTypeId), source: "ai", locked: false })),
-    ]);
-    setSimFrac(0); setPlaying(false); setTab("analysis");
-    notify(`AI generated ${pts.length} waypoints (${via}) — your pinned points kept`);
-  }, [start, end, altitudeM, missionTypeId, droneId, effPayload, newPoint, notify]);
+    if (weather.rain >= 3) { bump("NO-GO"); reasons.push({ level: "bad", text: `Heavy rain (${weather.rain} mm/h) — unsafe for electronics & optics` }); }
+    else if (weather.rain > 0) { bump("CAUTION"); reasons.push({ level: "warn", text: `Light precipitation (${weather.rain} mm/h)` }); }
 
-  const aiReplanCommit = useCallback(() => {
-    const r = optimizeRoute({ start, end, points: userPoints, areas: CRITICAL_AREAS, altitudeM, missionTypeId, terrainOpts });
-    setUserPoints(r.waypoints.map((w) => (w.uid != null
-      ? userPoints.find((u) => u.uid === w.uid)
-      : newPoint({ lat: round6(w.lat), lng: round6(w.lng), alt: w.alt, action: w.action, source: "detour", kind: w.kind, locked: false }))).filter(Boolean));
-    notify("AI re-plan applied to your waypoint list");
-  }, [start, end, userPoints, altitudeM, missionTypeId, newPoint, notify, terrainOpts]);
+    if (isNight && camInfo.camKey !== "thermal") { bump("CAUTION"); reasons.push({ level: "warn", text: "Night mission with daylight EO camera — switch to Thermal" }); }
+    if (!reasons.length) reasons.push({ level: "good", text: "All terrain, airspace, weather, icing and battery checks clear" });
+    return { verdict, reasons };
+  }, [start, end, terrain, profMinClear, geofence, energy.battRemainPct, weather, wLimit.kt, drone.name, launchElevEst, planAlt, isNight, camInfo.camKey]);
 
-  const mainAction = userPoints.length ? aiReplanCommit : aiGenerate;
-  const canPlan = !!start && !!end && wRisk.rating !== "NO-GO";
+  /* ── Simulation loop (4×–60×, 50 ms tick) ── */
+  const simActive = playing || simFrac > 0;
+  const strikeFrac = terrain.strike?.frac ?? (terrain.strike?.distM && distanceM > 0 ? terrain.strike.distM / distanceM : null);
+  const crashed = !!(strikeFrac != null && simFrac >= strikeFrac && simFrac > 0);
+  const simElapsedMin = simFrac * (energy.flightMin || 1);
+  const simBatteryPct = Math.max(0, 100 - simFrac * energy.battUsedPct);
+  const batteryDead = simActive && simBatteryPct <= 0.1;
 
-  const swapRoute = () => {
-    setStartId(endId); setEndId(startId);
-    setCustomStart(customEnd); setCustomEnd(customStart);
-    setFitNonce((n) => n + 1);
-  };
-  const pickHour = (h) => setMissionTime(`${pad(h)}:00`);
-
-  /* simulation */
-  const simTotalSec = Math.max(1, energy.requiredMin * 60);
   useEffect(() => {
     if (!playing) return;
+    if (crashed || batteryDead || simFrac >= 1) { setPlaying(false); return; }
+    const totalSec = Math.max(10, (energy.flightMin || 1) * 60);
+    const tickMs = 50;
     const id = setInterval(() => {
-      setSimFrac((f) => { const nf = f + (0.1 * simSpeed) / simTotalSec; if (nf >= 1) { setPlaying(false); return 1; } return nf; });
-    }, 100);
+      setSimFrac((f) => {
+        const next = f + ((tickMs / 1000) * simSpeed) / totalSec;
+        if (strikeFrac != null && next >= strikeFrac) { setPlaying(false); return strikeFrac; }
+        if (next >= 1) { setPlaying(false); return 1; }
+        return next;
+      });
+    }, tickMs);
     return () => clearInterval(id);
-  }, [playing, simSpeed, simTotalSec]);
-  const simActive = simFrac > 0 && path.length > 1;
-  const simPos = simActive ? interpolatePath(path, legs, simFrac) : null;
-  const simTrail = useMemo(() => {
-    if (!simActive || !simPos) return [];
-    const pts = path.slice(0, simPos.leg).map((p) => [p.lat, p.lng]);
-    pts.push([simPos.lat, simPos.lng]);
-    return pts;
-  }, [simActive, simPos, path]);
-  const simElapsedMin = simFrac * energy.requiredMin;
-  const simBatteryPct = Math.max(0, 100 - (simElapsedMin / Math.max(energy.availableMin, 0.001)) * 100);
-  const toggleSim = useCallback(() => {
-    if (path.length < 2) return;
-    if (simFrac >= 1 || crashed) { setSimFrac(0); setCrashed(false); }
-    setPlaying((p) => !p);
-  }, [path.length, simFrac, crashed]);
-  const resetSim = () => { setPlaying(false); setSimFrac(0); setCrashed(false); };
+  }, [playing, simSpeed, energy.flightMin, strikeFrac, crashed, batteryDead, simFrac]);
 
-  /* terrain impact during simulation */
-  const strikeFrac = terrain.strike && distanceM > 0 ? terrain.strike.d / distanceM : null;
-  useEffect(() => {
-    if (strikeFrac == null) { if (crashed) setCrashed(false); return; }
-    if (!crashed && simFrac > 0 && simFrac >= strikeFrac) {
-      setPlaying(false);
-      setSimFrac(strikeFrac);
-      setCrashed(true);
-      notify(`💥 Terrain impact between ${terrain.strike.from} and ${terrain.strike.to}`, "bad");
-    } else if (crashed && simFrac < strikeFrac - 1e-6) {
-      setCrashed(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [simFrac, strikeFrac]);
+  const toggleSim = useCallback(() => {
+    if (crashed || batteryDead || simFrac >= 1) { setSimFrac(0); setPlaying(true); }
+    else setPlaying((p) => !p);
+  }, [crashed, batteryDead, simFrac]);
+
+  const resetSim = useCallback(() => { setPlaying(false); setSimFrac(0); }, []);
+
+  /* ── 3 Suggested Routes (Direct, Safest, Best Camera) with live reasons ── */
+  const suggested = useMemo(() => buildRouteSuggestions({
+    start, end, missionTypeId, drone, payloadKg,
+    baseAltitudeM: Number(altitudeM) || 120,
+    minClearM, areas: CRITICAL_AREAS, weather, wLimit, camInfo, targetGsd,
+    terrainReady: terrainReady && terrainBypass,
+    launchElev: terrain.launchElev ?? launchElevEst,
+    elevationAt, radioLOS, gcsAntM: GCS_ANT_M,
+    optimizeRoute, buildPath, legDistances, analyzeTerrain, geofenceCheck,
+    legWinds, computeEnergy, altForGsd, gsdCmOf, footprintM, isNight, bingoPct: BINGO_PCT,
+  }), [start, end, missionTypeId, drone, payloadKg, altitudeM, minClearM, weather, wLimit, camInfo, targetGsd, terrainReady, terrainBypass, terrain.launchElev, launchElevEst, isNight]);
+
+  const applySuggestedRoute = useCallback((r) => {
+    setRouteProfile(r.id);
+    setAltitudeM(r.cruiseAlt);
+    setUserPoints(r.waypoints.map((p) => ({
+      uid: nextUid(),
+      lat: +Number(p.lat).toFixed(6),
+      lng: +Number(p.lng).toFixed(6),
+      alt: p.alt ?? r.cruiseAlt,
+      action: p.action || defaultAction(missionTypeId),
+      locked: !!p.locked,
+      source: p.source || "ai",
+      kind: p.kind,
+      zone: p.zone,
+      role: p.role,
+      why: p.why,
+      ifRemoved: p.ifRemoved,
+      deviationM: p.deviationM,
+      deviationDir: p.deviationDir,
+    })));
+    resetSim();
+    setRoutesModalOpen(false);
+    showToast(`Applied ${r.label} (${fmtKm(r.distanceM)}, ${r.cruiseAlt} m cruise)`, "good");
+  }, [missionTypeId, resetSim, showToast]);
+
+  const simPos = useMemo(() => (simActive ? interpolatePath(path, legs, simFrac) : null), [simActive, path, legs, simFrac]);
   const simProfile = terrain.available && simFrac > 0 ? profileAt(terrain, simFrac * distanceM) : null;
 
-  /* raise altitudes so every leg clears terrain by minClearM */
-  const applyTerrainFix = () => {
-    const { byUid, defaultNeeded, maxNeeded } = terrain.fix;
-    const cap = drone.maxAlt;
-    setUserPoints((ps) => ps.map((p) => {
-      const need = byUid.get(p.uid);
-      return need && need > p.alt ? { ...p, alt: Math.min(need, cap) } : p;
+  /* ── Drone-cam feed data ── */
+  const feedPos = simPos || (path[0] ? { lat: path[0].lat, lng: path[0].lng, alt: 0, leg: 1, nextId: path[1]?.id } : null);
+  const feedLeg = Math.min(path.length - 1, Math.max(1, feedPos?.leg ?? 1));
+  const feedHeading = path.length > 1 ? bearingDeg(path[feedLeg - 1], path[feedLeg]) : 0;
+  const feedAgl = simProfile?.clear != null ? Math.max(5, simProfile.clear) : (simPos ? Math.max(10, simPos.alt) : planAlt);
+  const feedLink = simPos && start && terrain.available && simProfile?.flight != null && terrain.launchElev != null
+    ? radioLOS(start, terrain.launchElev + GCS_ANT_M, simPos, simProfile.flight).status
+    : "clear";
+  const hudRight = view === "3d" && camFeedOpen ? "right-[332px]" : "right-3";
+
+  /* ── Live In-Flight HUD data (Compass, Weather, Wind, Cloud Clearance, Altitude, Lat/Lng) ── */
+  const flightHud = useMemo(() => {
+    const baseElev = terrain.launchElev ?? launchElevEst;
+    const relM = Math.round(simPos ? simPos.alt : planAlt);
+    const gndRaw = simProfile?.ground ?? (feedPos ? elevationAt(feedPos.lat, feedPos.lng) : null);
+    const amslM = Math.round(simProfile?.flight ?? (baseElev + relM));
+    const gndM = gndRaw != null ? Math.round(gndRaw) : Math.round(baseElev);
+    const aglM = Math.max(0, Math.round(feedAgl));
+    const hdgDeg = Math.round(((feedHeading % 360) + 360) % 360);
+    const hdgCard = compass16(hdgDeg);
+    const windDir = weather.windDir ?? 280;
+    const relRad = toRad(hdgDeg - windDir);
+    const headKt = Math.round((weather.wind ?? 0) * Math.cos(relRad));
+    const crossKt = Math.round(Math.abs((weather.wind ?? 0) * Math.sin(relRad)));
+    const tempC = tempAtElevation(weather.temp ?? 15, amslM, baseElev);
+    const icing = normalizeIcing(snowIcingStatus(tempC, weather), tempC, weather);
+    const cloudBaseM = weather.cloudBaseM || 1800;
+    const cloudClearM = Math.round(cloudBaseM - aglM);
+    const cloudStatus = cloudClearM <= 0 ? "bad" : cloudClearM < 150 ? "warn" : "good";
+    return {
+      hdgDeg, hdgCard, aglM, relM, amslM, gndM,
+      windKt: weather.wind ?? 0, gustKt: weather.gust ?? 0, windDir, windCard: compass16(windDir),
+      headKt, crossKt, tempC, icing,
+      rain: weather.rain ?? 0, vis: weather.vis ?? 10,
+      cloudBaseM, cloudClearM, cloudStatus,
+      lat: feedPos?.lat ?? null, lng: feedPos?.lng ?? null,
+      mgrs: feedPos ? toMGRS(feedPos.lat, feedPos.lng, 4) : "—",
+    };
+  }, [terrain.launchElev, launchElevEst, simPos, planAlt, simProfile, feedPos, feedAgl, feedHeading, weather]);
+
+  useEffect(() => {
+    if (playing) setHudExpanded(true);
+  }, [playing]);
+
+  /* ═══ WAYPOINT ASSESSMENT & 4-PART OPERATOR BRIEFING ═══════════════════════
+     assessWaypoint MUST stay declared BEFORE briefWaypoint (avoids TDZ). */
+  const assessWaypoint = useCallback((p, idx) => {
+    const prev = idx > 0 ? path[idx - 1] : null;
+    const legM = legs[idx]?.legM ?? 0;
+    const cumM = legs[idx]?.cumM ?? 0;
+    const frac = distanceM > 0 ? cumM / distanceM : 0;
+    const baseElev = terrain.launchElev ?? launchElevEst;
+    const gnd = elevationAt(p.lat, p.lng);
+    const flightAMSL = baseElev + (p.alt ?? planAlt);
+    const agl = gnd != null ? flightAMSL - gnd : (p.alt ?? planAlt);
+    const clearStatus = agl < 0 ? "bad" : agl < profMinClear ? "warn" : "good";
+
+    let nearestZone = null;
+    for (const a of CRITICAL_AREAS) {
+      const d = prev ? segApproach(prev, p, a).dist : haversine(p, a);
+      const margin = d - a.radiusM;
+      if (!nearestZone || margin < nearestZone.margin) nearestZone = { area: a, distM: d, margin };
+    }
+    const zoneStatus = !nearestZone ? "good"
+      : nearestZone.margin < 0 ? (nearestZone.area.kind === "red" ? "bad" : "warn")
+      : nearestZone.margin < 800 ? "warn" : "good";
+
+    const lw = prev ? legWindList.find((w) => w.i === idx) : null;
+    const headKt = lw ? lw.head : 0;
+    const crossKt = lw ? lw.cross : 0;
+    const brg = lw ? lw.brg : (prev ? bearingDeg(prev, p) : 0);
+    const windStatus = (weather.gust > wLimit.kt || crossKt > wLimit.kt * 0.75) ? "bad"
+      : (headKt > 12 || crossKt > 10 || weather.wind > wLimit.kt * 0.65) ? "warn" : "good";
+
+    const tempC = tempAtElevation(weather.temp, flightAMSL, baseElev);
+    const icing = normalizeIcing(snowIcingStatus(tempC, weather), tempC, weather);
+    const rainBad = weather.rain >= 3 || (weather.cloudBaseM && agl >= weather.cloudBaseM);
+    const rainWarn = weather.rain > 0 || weather.vis < 5 || (weather.cloudBaseM && agl >= weather.cloudBaseM * 0.85);
+    const weatherStatus = (icing.level === "bad" || rainBad) ? "bad"
+      : (icing.level === "warn" || rainWarn || windStatus === "warn") ? "warn" : "good";
+
+    const los = start && idx > 0
+      ? radioLOS(start, baseElev + GCS_ANT_M, p, flightAMSL)
+      : { status: "clear", D: 0, margin: 999 };
+
+    const etaMin = frac * (energy.flightMin || 0);
+    const battArrival = Math.max(0, 100 - frac * (energy.battUsedPct || 0));
+    const battStatus = battArrival < 10 ? "bad" : battArrival < BINGO_PCT ? "warn" : "good";
+
+    const safeAgl = Math.max(10, agl);
+    const gsdCm = gsdCmOf(camInfo.cam, safeAgl);
+    const swathM = footprintM(camInfo.cam, safeAgl);
+
+    const devM = p.deviationM != null
+      ? Math.round(p.deviationM)
+      : (start && end && idx > 0 && idx < path.length - 1 ? Math.round(segApproach(start, end, p).dist) : 0);
+    const isDiverted = devM >= 60 || p.source === "detour";
+
+    const worst = [clearStatus, zoneStatus, windStatus, weatherStatus, los.status === "blocked" ? "bad" : los.status === "marginal" ? "warn" : "good", battStatus];
+    const overall = worst.includes("bad") ? "bad" : worst.includes("warn") ? "warn" : "good";
+
+    return {
+      idx, prev, legM, cumM, baseElev, gnd, flightAMSL, agl, clearStatus,
+      nearestZone, zoneStatus, headKt, crossKt, brg, windStatus,
+      tempC, icing, rainBad, rainWarn, weatherStatus,
+      los, etaMin, battArrival, battStatus, gsdCm, swathM,
+      devM, isDiverted, overall,
+    };
+  }, [path, legs, distanceM, terrain.launchElev, launchElevEst, planAlt, profMinClear, legWindList, weather, wLimit.kt, start, end, energy.flightMin, energy.battUsedPct, camInfo.cam]);
+
+  const briefWaypoint = useCallback((p, idx) => {
+    const a = assessWaypoint(p, idx);
+    const prevId = a.prev ? (a.prev.id === "START" ? "LP" : a.prev.id) : null;
+    const curId = p.id === "START" ? "LP" : p.id === "END" ? "LZ" : p.id;
+    const wpt = wpType(p);
+
+    const legTitle = prevId ? `1 · Leg ${prevId} → ${curId}` : `1 · Launch Point (${curId})`;
+    const legBullets = [];
+    if (prevId) {
+      if (a.isDiverted) {
+        legBullets.push(`Diverted ${fmtKm(a.devM)} ${p.deviationDir && p.deviationDir !== "offset" ? `(${p.deviationDir}) ` : ""}off the straight line.`);
+        if (p.why) legBullets.push(`Why not straight: ${p.why}`);
+      } else {
+        legBullets.push(`Straight track (${fmtKm(a.legM)}, bearing ${String(Math.round(a.brg)).padStart(3, "0")}° ${compass16(a.brg)}) — no artificial zig-zag; straight corridor is usable.`);
+        if (p.why) legBullets.push(p.why);
+      }
+      const windText = Math.abs(a.headKt) < 2
+        ? `calm along-track, crosswind ${Math.round(a.crossKt)} kt`
+        : `${a.headKt > 0 ? "headwind" : "tailwind"} ${Math.round(Math.abs(a.headKt))} kt, crosswind ${Math.round(a.crossKt)} kt (limit ${wLimit.kt} kt)`;
+      const rainText = weather.rain > 0 ? `rain ${weather.rain} mm/h` : "dry (0 mm/h)";
+      const visText = `vis ${weather.vis} km, cloud base ~${weather.cloudBaseM || 1500} m`;
+      const iceText = `${a.tempC.toFixed(1)}°C at ${Math.round(a.flightAMSL)} m AMSL (${a.icing.label})`;
+      const terrText = a.gnd != null ? `${Math.round(a.agl)} m AGL over ${Math.round(a.gnd)} m ground (min ${profMinClear} m)` : `${Math.round(a.agl)} m planned AGL`;
+      const airText = a.nearestZone ? `${a.nearestZone.margin >= 0 ? `${fmtKm(a.nearestZone.margin)} clear of` : `${fmtKm(-a.nearestZone.margin)} INSIDE`} ${a.nearestZone.area.name}` : "clear of charted zones";
+      const linkText = `radio LOS ${a.los.status.toUpperCase()}${a.los.margin != null && a.los.margin < 500 ? ` (${Math.round(a.los.margin)} m margin)` : ""}`;
+      legBullets.push(`Conclusion — Terrain: ${terrText} · Airspace: ${airText} · Wind: ${windText} · Rain/Vis: ${rainText}, ${visText} · Snow/Icing: ${iceText} · Link: ${linkText}.`);
+    } else {
+      legBullets.push(`Take-off from ${p.name || "Launch Site"} at ${Math.round(a.baseElev)} m AMSL. Climbs to ${planAlt} m before starting leg 1.`);
+      legBullets.push(`Surface weather: ${weather.temp}°C, wind ${weather.wind} kt (gust ${weather.gust} kt) from ${compass16(weather.windDir)}, ${weather.rain > 0 ? `rain ${weather.rain} mm/h` : "dry"}, vis ${weather.vis} km.`);
+    }
+
+    const roleBullets = [
+      `${wpt.code} (${wpt.name}) — Action: ${p.action || "Waypoint"}${p.role ? ` · ${p.role}` : ""}.`,
+      `Altitude ${p.alt ?? planAlt} m rel (${Math.round(a.flightAMSL)} m AMSL) · Camera ${camInfo.cam.name}: ${fmtKm(a.swathM)} swath at ${a.gsdCm.toFixed(1)} cm/px detail.`,
+    ];
+
+    const riskBullets = [
+      `Clearance: ${Math.round(a.agl)} m AGL (${a.clearStatus === "good" ? "Safe" : a.clearStatus === "warn" ? "Low clearance" : "TERRAIN HIT"}) · Radio link: ${a.los.status.toUpperCase()}.`,
+      `Arrival: ETA +${fmtMin(a.etaMin)} · Battery ~${Math.round(a.battArrival)}% (${a.battArrival < BINGO_PCT ? "Below Bingo!" : a.battArrival < JOKER_PCT ? "Near Joker" : "Healthy reserve"}).`,
+      `Temp / Icing: ${a.tempC.toFixed(1)}°C (${a.icing.label}) · Wind: ${Math.round(a.crossKt)} kt crosswind.`,
+    ];
+
+    const remText = p.id === "START" || p.id === "END"
+      ? "Required mission endpoint — cannot be removed (drag or choose another site to relocate)."
+      : p.ifRemoved
+        || (p.source === "detour"
+          ? `Removing this bypass pulls the straight track back toward ${p.zone || "a terrain ridge / restricted zone"}.`
+          : `Removing ${curId} straightens ${prevId || "prev"} → ${path[idx + 1]?.id || "next"}, saving a turn but skipping its ${p.action || "checkpoint"} check.`);
+
+    return {
+      assessment: a,
+      sections: [
+        { key: "leg", title: legTitle, bullets: legBullets },
+        { key: "role", title: "2 · Mission Role & Action", bullets: roleBullets },
+        { key: "risk", title: "3 · Risk & Safety Check", bullets: riskBullets },
+        { key: "removed", title: "4 · What Happens If Removed", bullets: [remText] },
+      ],
+    };
+  }, [assessWaypoint, weather, wLimit.kt, profMinClear, planAlt, camInfo.cam.name, path]);
+
+  const explainWaypoint = useCallback((p, idx) => {
+    const b = briefWaypoint(p, idx);
+    return b.sections[0]?.bullets.join(" ") || p.why || "Mission waypoint.";
+  }, [briefWaypoint]);
+
+  const waypointBriefText = useCallback((p, idx) => {
+    const b = briefWaypoint(p, idx);
+    return b.sections.map((s) => `${s.title}\n${s.bullets.map((x) => `  • ${x}`).join("\n")}`).join("\n");
+  }, [briefWaypoint]);
+
+  /* ═══ MUTATIONS: WAYPOINTS, AI GENERATE, RE-PLAN ═══════════════════════════ */
+  const addPoint = useCallback((ll) => {
+    setUserPoints((pts) => [
+      ...pts,
+      {
+        uid: nextUid(),
+        lat: ll.lat,
+        lng: ll.lng,
+        alt: planAlt,
+        action: defaultAction(missionTypeId),
+        locked: true,
+        source: "user",
+        role: "Operator-pinned waypoint",
+        why: "Manually added by operator on map.",
+      },
+    ]);
+    setAddMode(false);
+    showToast("Waypoint pinned", "good");
+  }, [planAlt, missionTypeId, showToast]);
+
+  const updatePoint = useCallback((uid, patch) => {
+    setUserPoints((pts) => pts.map((p) => (p.uid === uid ? { ...p, ...patch, locked: patch.locked ?? true } : p)));
+  }, []);
+
+  const removePoint = useCallback((uid) => {
+    setUserPoints((pts) => pts.filter((p) => p.uid !== uid));
+  }, []);
+
+  const aiGenerate = useCallback(() => {
+    if (!start || !end) { showToast("Set Start and End points first", "warn"); return; }
+    const res = generateSmartWaypoints({
+      start,
+      end,
+      missionTypeId,
+      altitudeM: planAlt,
+      areas: scaledAreas,
+      weather,
+      wLimit,
+      terrainReady: terrainReady && terrainBypass,
+      launchElev: terrain.launchElev ?? launchElevEst,
+      minClearM: profMinClear,
+      elevationAt,
+      radioLOS,
+      gcsAntM: GCS_ANT_M,
+    });
+    const rawPts = Array.isArray(res) ? res : (res?.waypoints || []);
+    const next = rawPts.map((p) => ({
+      uid: nextUid(),
+      lat: +Number(p.lat).toFixed(6),
+      lng: +Number(p.lng).toFixed(6),
+      alt: p.alt ?? planAlt,
+      action: p.action || defaultAction(missionTypeId),
+      locked: !!p.locked,
+      source: p.source || "ai",
+      kind: p.kind,
+      role: p.role,
+      why: p.why,
+      ifRemoved: p.ifRemoved,
+      deviationM: p.deviationM,
+      deviationDir: p.deviationDir,
     }));
-    if (defaultNeeded > altitudeM) setAltitudeM(Math.min(Math.ceil(defaultNeeded / 10) * 10, cap));
+    setUserPoints(next);
     resetSim();
-    notify(maxNeeded > cap ? `Raised to ceiling ${cap} m — ridge still too high, re-route around it` : `Altitudes raised to clear terrain by ${minClearM} m`, maxNeeded > cap ? "warn" : "good");
+    const divertedCount = next.filter((x) => (x.deviationM || 0) >= 60 || x.source === "detour").length;
+    showToast(
+      `Generated ${next.length} straight-first waypoint${next.length === 1 ? "" : "s"}${divertedCount ? ` (${divertedCount} hazard deviation${divertedCount === 1 ? "" : "s"})` : " (all straight)"}`,
+      "good",
+    );
+  }, [start, end, missionTypeId, planAlt, scaledAreas, weather, wLimit, terrainReady, terrainBypass, terrain.launchElev, launchElevEst, profMinClear, resetSim, showToast]);
+
+  const aiReplanCommit = useCallback(() => {
+    if (!start || !end) return;
+    const res = optimizeRoute({
+      start,
+      end,
+      points: userPoints,
+      areas: scaledAreas,
+      altitudeM: planAlt,
+      missionTypeId,
+      zoneScale: activeProfile.zoneScale || 1,
+      terrainOpts: { enabled: terrainBypass && terrainReady, minClearM: profMinClear, launchElev: terrain.launchElev ?? launchElevEst },
+    });
+    setUserPoints(res.waypoints.map((p) => ({
+      uid: p.uid || nextUid(),
+      lat: p.lat,
+      lng: p.lng,
+      alt: p.alt ?? planAlt,
+      action: p.action || "Waypoint",
+      locked: !!p.locked,
+      source: p.source || "ai",
+      kind: p.kind,
+      zone: p.zone,
+      role: p.role,
+      why: p.why,
+      ifRemoved: p.ifRemoved,
+      deviationM: p.deviationM,
+      deviationDir: p.deviationDir,
+    })));
+    showToast("Route re-planned & committed", "good");
+  }, [start, end, userPoints, scaledAreas, planAlt, missionTypeId, activeProfile.zoneScale, terrainBypass, terrainReady, profMinClear, terrain.launchElev, launchElevEst, showToast]);
+
+  /* ── Save / Restore / Back to PlanPage ── */
+  const snapshot = useCallback(() => ({
+    id: `m_${Date.now()}`,
+    name: saveName.trim() || `${missionType?.name || "Mission"} · ${start?.name || "Start"} → ${end?.name || "End"}`,
+    savedAt: new Date().toISOString(),
+    params: {
+      missionTypeId, droneId, payloadKg, altitudeM, altRef,
+      startId, endId, customStart, customEnd,
+      missionDate, missionTime,
+      autoReplan, terrainBypass, minClearM, routeProfile, lightMode, camMode, targetGsd, platformClass, ewMode,
+    },
+    userPoints: userPoints.map(({ lat, lng, alt, action, locked, source, kind, role, why, ifRemoved, deviationM, deviationDir }) => ({
+      lat, lng, alt, action, locked, source, kind, role, why, ifRemoved, deviationM, deviationDir,
+    })),
+    checks,
+  }), [saveName, missionType, start, end, missionTypeId, droneId, payloadKg, altitudeM, altRef, startId, endId, customStart, customEnd, missionDate, missionTime, autoReplan, terrainBypass, minClearM, routeProfile, lightMode, camMode, targetGsd, platformClass, ewMode, userPoints, checks]);
+
+  const saveCurrentMission = () => {
+    const snap = snapshot();
+    const list = [snap, ...savedMissions].slice(0, 20);
+    setSavedMissions(list);
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+    setSaveName("");
+    showToast(`Saved "${snap.name}"`, "good");
   };
 
-  /* brief / export / import / saves */
-  const brief = useMemo(() => [
-    `MISSION BRIEF — ${missionId}`,
-    `Status: ${readiness.status} (readiness ${readiness.score}/100)`,
-    `Type: ${mission?.name} | Platform: ${drone.name}${drone.isDJI ? " (DJI, integrated sensors)" : ` | Payload ${effPayload.toFixed(1)} kg`} | Alt ${altitudeM} m AGL`,
-    `Launch: ${missionWhen.toLocaleString("en-IN")}`,
-    `Start: ${start?.name ?? "—"} (${fmtLL(start)})`,
-    `End:   ${end?.name ?? "—"} (${fmtLL(end)})`,
-    `Route: ${fmtKm(distanceM)} | ${waypoints.filter((w) => w.source !== "detour").length} waypoints + ${waypoints.filter((w) => w.source === "detour").length} AI detours | route risk ${routeRisk}/100`,
-    ...waypoints.map((w) => `  ${w.id.padEnd(5)} ${fmtLL(w)}  ${w.alt} m  ${w.action}${w.locked ? "  [pinned]" : ""}`),
-    `Weather: ${weather.condition}, ${weather.temp}°C, wind ${weather.wind} kt gust ${weather.gust} kt, vis ${weather.visibility} km, rain ${weather.rain} mm/h — risk ${wRisk.rating} (${wRisk.score})`,
-    `Energy: need ${fmtMin(energy.requiredMin)} | available ${fmtMin(energy.availableMin)} | reserve ${fmtMin(energy.reserveMin)} | margin ${fmtMin(energy.marginMin)} min`,
-    `Terrain: ${!terrain.available ? "no heightmap" : terrain.strike ? `IMPACT ${terrain.strike.from}→${terrain.strike.to} (ridge ${Math.round(terrain.strike.ridge)} m, flight ${Math.round(terrain.strike.flight)} m AMSL)` : `clear, min clearance ${terrain.minClear != null ? Math.round(terrain.minClear) + " m" : "—"}`} | altitude ref: ${altRef === "takeoff" ? "above take-off" : "terrain-follow AGL"} | launch elev ${terrain.launchElev != null ? Math.round(terrain.launchElev) + " m" : "—"}`,
-    `Geofence: ${geoHits.length ? geoHits.map((h) => `${h.area.name} (${h.severity === "near" ? `clear by ${fmtKm(h.clearanceM)}` : "CONFLICT"})`).join("; ") : "No conflicts"}`,
-    `AI planner: ${aiLog.map((l) => l.text).join(" | ")}`,
-    `Pre-flight: ${checksDone}/${CHECKLIST.length} complete`,
-    ...(readiness.blockers.length ? ["BLOCKERS:", ...readiness.blockers.map((b) => `  - ${b}`)] : []),
-    ...(readiness.warnings.length ? ["CAUTIONS:", ...readiness.warnings.map((w) => `  - ${w}`)] : []),
-    `Best weather window: ${bestWindow ? `${pad(bestWindow.hour)}:00 (risk ${bestWindow.risk.score})` : "—"}`,
-  ].join("\n"), [missionId, readiness, mission, drone, effPayload, altitudeM, missionWhen, start, end, distanceM, waypoints, routeRisk, weather, wRisk, energy, geoHits, aiLog, checksDone, bestWindow, terrain, altRef]);
-
-  const snapshot = () => ({
-    app: "drone-mission-assist", version: 3, missionId, savedAt: new Date().toISOString(),
-    params: { missionTypeId, droneId, payloadKg, altitudeM, startId, endId, customStart, customEnd, missionDate, missionTime, autoReplan, altRef, minClearM },
-    userPoints, checks,
-    plan: { waypoints: waypoints.map(({ id, lat, lng, alt, action, source, locked }) => ({ id, lat, lng, alt, action, source, locked })) },
-    readiness: { status: readiness.status, score: readiness.score },
-  });
-  const restore = (data) => {
-    if (!data?.params) throw new Error("Not a mission file");
-    const p = data.params;
-    setMissionTypeId(p.missionTypeId); setDroneId(p.droneId);
-    setPayloadKg(Number(p.payloadKg) || 0); setAltitudeM(Number(p.altitudeM) || 400);
-    setStartId(p.startId); setEndId(p.endId);
-    if (validLL(p.customStart)) setCustomStart(p.customStart);
-    if (validLL(p.customEnd)) setCustomEnd(p.customEnd);
-    setMissionDate(p.missionDate); setMissionTime(p.missionTime);
-    if (typeof p.autoReplan === "boolean") setAutoReplan(p.autoReplan);
-    if (p.altRef === "takeoff" || p.altRef === "terrain") setAltRef(p.altRef);
-    if (Number.isFinite(p.minClearM)) setMinClearM(p.minClearM);
-    if (Array.isArray(data.checks) && data.checks.length === CHECKLIST.length) setChecks(data.checks.map(Boolean));
-    const src = Array.isArray(data.userPoints) ? data.userPoints : (data.plan?.waypoints || []).map((w) => ({ ...w, source: "ai", locked: false }));
-    setUserPoints(src.filter(validLL).map((w) => ({ uid: uidRef.current++, lat: w.lat, lng: w.lng, alt: w.alt ?? 400, action: w.action || "Waypoint", locked: !!w.locked, source: w.source || "user" })));
-    setFitNonce((n) => n + 1);
+  const restoreMission = (snap) => {
+    if (!snap?.params) return;
+    const p = snap.params;
+    setMissionTypeId(p.missionTypeId || defaultMission);
+    setDroneId(p.droneId || defaultDrone);
+    setPayloadKg(p.payloadKg ?? 1);
+    setAltitudeM(p.altitudeM ?? 120);
+    setAltRef(p.altRef || "AGL");
+    setStartId(p.startId || defaultStart);
+    setEndId(p.endId || defaultEnd);
+    if (p.customStart) setCustomStart(p.customStart);
+    if (p.customEnd) setCustomEnd(p.customEnd);
+    if (p.missionDate) setMissionDate(p.missionDate);
+    if (p.missionTime) setMissionTime(p.missionTime);
+    setAutoReplan(p.autoReplan ?? true);
+    setTerrainBypass(p.terrainBypass ?? true);
+    setMinClearM(p.minClearM ?? 60);
+    setRouteProfile(p.routeProfile || "shortest");
+    setLightMode(p.lightMode || "auto");
+    setCamMode(p.camMode || "auto");
+    setTargetGsd(p.targetGsd ?? 4);
+    if (p.platformClass) setPlatformClass(p.platformClass);
+    if (p.ewMode) setEwMode(p.ewMode);
+    setUserPoints((snap.userPoints || []).map((pt) => ({
+      uid: nextUid(),
+      lat: pt.lat,
+      lng: pt.lng,
+      alt: pt.alt,
+      action: pt.action || "Waypoint",
+      locked: !!pt.locked,
+      source: pt.source || "ai",
+      kind: pt.kind,
+      role: pt.role,
+      why: pt.why,
+      ifRemoved: pt.ifRemoved,
+      deviationM: pt.deviationM,
+      deviationDir: pt.deviationDir,
+    })));
+    setChecks(snap.checks || {});
+    setSavedOpen(false);
     resetSim();
-  };
-  const persist = (list) => { setSaved(list); try { localStorage.setItem(SAVE_KEY, JSON.stringify(list)); } catch { notify("Browser storage unavailable", "warn"); } };
-  const saveMission = () => { const s = snapshot(); persist([s, ...saved.filter((x) => x.missionId !== s.missionId)].slice(0, 20)); notify(`Saved ${s.missionId}`); };
-  const importFile = (e) => {
-    const f = e.target.files?.[0]; if (!f) return;
-    const reader = new FileReader();
-    reader.onload = () => { try { restore(JSON.parse(reader.result)); notify("Mission imported"); } catch (err) { notify(`Import failed: ${err.message}`, "bad"); } };
-    reader.readAsText(f); e.target.value = "";
-  };
-  const copyBrief = async () => {
-    try { await navigator.clipboard.writeText(brief); notify("Brief copied to clipboard"); }
-    catch { download(`${missionId}-brief.txt`, brief, "text/plain"); notify("Brief downloaded"); }
+    showToast(`Loaded "${snap.name}"`, "good");
   };
 
-  /* keyboard shortcuts */
+  const backToPlanSetup = () => {
+    const draft = { ...snapshot(), fromPlanPage: true };
+    try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch { /* ignore */ }
+    navigate(PLAN_ROUTE, { state: { planDraft: draft } });
+  };
+
+  /* ── Exports (JSON / KML / CSV) ── */
+  const exportJSON = () => {
+    downloadFile(`mission-${missionDate}.json`, JSON.stringify({ ...snapshot(), path, readiness, energy }, null, 2), "application/json");
+    showToast("Exported JSON flight plan", "good");
+  };
+  const exportCSV = () => {
+    const header = "Seq,ID,Type,Lat,Lng,MGRS,Alt_Rel_m,Action,Leg_m,Cum_m,Brief";
+    const rows = path.map((p, i) => {
+      const t = wpType(p).code;
+      const mgrs = toMGRS(p.lat, p.lng, 4);
+      const brief = explainWaypoint(p, i).replace(/"/g, '""');
+      return `${i + 1},${p.id},${t},${p.lat.toFixed(6)},${p.lng.toFixed(6)},"${mgrs}",${p.alt ?? planAlt},"${p.action || ""}",${Math.round(legs[i]?.legM || 0)},${Math.round(legs[i]?.cumM || 0)},"${brief}"`;
+    });
+    downloadFile(`navlog-${missionDate}.csv`, [header, ...rows].join("\n"), "text/csv");
+    showToast("Exported CSV nav log", "good");
+  };
+  const exportKML = () => {
+    const coords = path.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)},${Math.round((terrain.launchElev ?? launchElevEst) + (p.alt ?? planAlt))}`).join(" ");
+    const kml = `<?xml version="1.0" encoding="UTF-8"?>\n<kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>DMA Mission ${missionDate}</name><Placemark><name>Route</name><LineString><altitudeMode>absolute</altitudeMode><coordinates>${coords}</coordinates></LineString></Placemark></Document></kml>`;
+    downloadFile(`route-${missionDate}.kml`, kml, "application/vnd.google-earth.kml+xml");
+    showToast("Exported KML route", "good");
+  };
+
+  /* ── Keyboard shortcuts ── */
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === "Escape") { if (djiModal) setDjiModal(null); else if (clickMode) setClickMode(null); else setMapExpanded(false); return; }
-      if (isTyping(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "g" || e.key === "G") { e.preventDefault(); if (canPlan) mainAction(); }
+      if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target?.tagName)) return;
+      if (e.key === "h" || e.key === "H") setLeftOpen((v) => !v);
       else if (e.key === " ") { e.preventDefault(); toggleSim(); }
-      else if (e.key === "r" || e.key === "R") resetSim();
-      else if (e.key === "s" || e.key === "S") { e.preventDefault(); saveMission(); }
-      else if (e.key === "w" || e.key === "W") setClickMode((m) => (m === "wp" ? null : "wp"));
-      else if (e.key === "f" || e.key === "F") setMapExpanded((v) => !v);
+      else if (e.key === "Escape") { setRoutesModalOpen(false); setCompareOpen(false); setBriefOpen(false); setSavedOpen(false); setSelectedWpId(null); setAddMode(false); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [toggleSim]);
 
-  const toneColor = (t) => STATUS_COLOR[t] || "#22c55e";
-  const fitKey = `${start ? fmtLL(start) : ""}|${end ? fmtLL(end) : ""}|${fitNonce}`;
-  const routeIndex = useMemo(() => new Map(waypoints.filter((w) => w.uid != null).map((w) => [w.uid, w.id])), [waypoints]);
-  const detours = waypoints.filter((w) => w.source === "detour" && w.uid == null);
-  const pickHint = clickMode === "start" ? "Click the map to set START" : clickMode === "end" ? "Click the map to set END" : clickMode === "wp" ? "Click the map to add waypoints · Esc to stop" : null;
+  /* ── Fit map to route ── */
+  const fitMap = useCallback(() => {
+    if (!mapRef.current || path.length < 1) return;
+    if (path.length === 1) { mapRef.current.setView([path[0].lat, path[0].lng], 13); return; }
+    mapRef.current.fitBounds(L.latLngBounds(path.map((p) => [p.lat, p.lng])), { padding: [50, 50] });
+  }, [path]);
 
-  return (
-    <div className="h-[calc(100vh-120px)] p-4 max-w-[1600px] mx-auto flex flex-col gap-3">
-      <GlobalStyles />
-      <HudBar missionId={missionId} clock={clock} readiness={readiness} mission={mission} drone={drone} />
+  /* ── Checklist progress & Selected Waypoint Briefing ── */
+  const activeChecks = isNight ? ALL_CHECKS : CHECKLIST;
+  const checksDone = activeChecks.filter((c) => checks[c]).length;
+  const selectedWpIdx = useMemo(() => (selectedWpId ? path.findIndex((p) => p.id === selectedWpId) : -1), [selectedWpId, path]);
+  const selectedBrief = useMemo(() => (selectedWpIdx >= 0 ? briefWaypoint(path[selectedWpIdx], selectedWpIdx) : null), [selectedWpIdx, path, briefWaypoint]);
 
-      <div className="grid lg:grid-cols-12 gap-4 flex-1 min-h-0">
-        {/* ───────── LEFT — PLANNING PANEL ───────── */}
-        <aside className="lg:col-span-4 h-full overflow-y-auto dma-scroll pr-1 space-y-3 dma-noprint">
-          <StepCard n="1" title="Mission Type">
-            <div className="grid grid-cols-2 gap-2">
-              {MISSION_TYPES.map((m) => (
-                <button key={m.id} onClick={() => setMissionTypeId(m.id)}
-                  className={`rounded-lg p-2.5 text-left border transition ${missionTypeId === m.id ? "border-accent bg-accent/10 shadow-[0_0_12px_rgba(34,197,94,.25)]" : "border-white/10 bg-panelLight hover:border-accent/40"}`}>
-                  <div className="flex items-center gap-2"><span style={{ color: m.color }} className="text-base">{m.icon}</span><span className="text-[11px] font-bold text-white">{m.name}</span></div>
-                  <div className="text-[10px] text-slate-400 mt-1 leading-tight">{m.desc}</div>
-                </button>
-              ))}
-            </div>
-          </StepCard>
+  /* ═══ COMPARE CENTER: ALL 3 ROUTES + ALL WAYPOINTS (5 DOMAINS + USER VIEW) ═ */
+  const renderCompareModal = () => {
+    if (!compareOpen) return null;
 
-          <StepCard n="2" title="Drone / Platform" right={drone.isDJI ? <Pill color="#38bdf8">DJI</Pill> : null}>
-            <select value={droneId} onChange={(e) => setDroneId(e.target.value)}
-              className="w-full bg-panelLight text-sm rounded-lg p-2.5 border border-white/10 mb-3 text-white font-semibold">
-              <optgroup label="Mission platforms">
-                {platforms.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </optgroup>
-              <optgroup label="DJI surveillance drones">
-                {DJI_PLATFORMS.map((p) => {
-                  const f = djiFit(p.dji, weather).status;
-                  return <option key={p.id} value={p.id}>{p.dji.icon} {p.name} · {p.dji.maxFlightTime} {f === "good" ? "✓" : f === "warn" ? "▲" : "✕"}</option>;
-                })}
-              </optgroup>
-            </select>
+    const baseElev = terrain.launchElev ?? launchElevEst;
+    const tallestPeakAMSL = path.reduce((m, p) => {
+      const g = elevationAt(p.lat, p.lng);
+      return g != null ? Math.max(m, g) : m;
+    }, baseElev);
 
-            {drone.isDJI ? (
-              <div className="space-y-2 mb-3">
-                <FitCard fit={fit} compact />
-                <div className="flex items-center justify-between text-[10px]">
-                  <span className="text-slate-500">Integrated sensors — no external payload</span>
-                  <button onClick={() => setDjiModal(drone.dji)} className="px-2 py-0.5 rounded bg-accent/20 text-accent border border-accent/30 font-bold">View full specs</button>
-                </div>
-              </div>
-            ) : (
-              <div className="mb-3">
-                <div className="flex justify-between text-[10px] uppercase text-slate-500 mb-1">
-                  <span>Payload (kg)</span>
-                  <span className={`font-mono ${payloadOK ? "text-good" : "text-bad"}`}>{payloadKg.toFixed(1)} / {drone.payload} kg</span>
-                </div>
-                <input type="range" min={0} max={drone.payload} step={0.1} value={Math.min(payloadKg, drone.payload)}
-                  onChange={(e) => setPayloadKg(parseFloat(e.target.value))} className="w-full" />
-              </div>
-            )}
+    const routeAudits = suggested.routes.map((r) => {
+      const gf = geofenceCheck(r.path || [], CRITICAL_AREAS);
+      const redZones = gf.filter((g) => g.severity === "bad");
+      const warnZones = gf.filter((g) => g.severity === "warn");
+      const nearZones = gf.filter((g) => g.severity === "near");
+      const cloudClearM = Math.round((weather.cloudBaseM || 1800) - (r.maxWpAlt || r.cruiseAlt || planAlt));
+      return {
+        r, gf, redZones, warnZones, nearZones, cloudClearM,
+        m: auditRouteDomains({
+          route: r, baseElev, minClearM, weather, wLimit,
+          platformClass, ewMode, camInfo, solarElev, start, areas: CRITICAL_AREAS,
+          elevationAt, radioLOS, gcsAntM: GCS_ANT_M,
+        }),
+      };
+    });
 
-            <div className="grid grid-cols-3 gap-2 text-[10px]">
-              <div className="bg-panelLight rounded p-2 border border-white/5"><div className="text-slate-500">Endurance*</div><div className="text-accent font-bold font-mono">{energy.availableMin.toFixed(0)} min</div></div>
-              <div className="bg-panelLight rounded p-2 border border-white/5"><div className="text-slate-500">Range</div><div className="text-accent font-bold font-mono">{(drone.range_sea * energy.payloadFactor).toFixed(0)} km</div></div>
-              <div className="bg-panelLight rounded p-2 border border-white/5"><div className="text-slate-500">Ground spd</div><div className="text-accent font-bold font-mono">{energy.groundKmh.toFixed(0)} km/h</div></div>
-            </div>
-            <div className="text-[9px] text-slate-500 mt-1.5">
-              *Corrected for {drone.isDJI ? "" : `payload ×${energy.payloadFactor.toFixed(2)}, `}temperature ×{energy.tempFactor.toFixed(2)}, wind ×{energy.windFactor.toFixed(2)}
-              {drone.isDJI && ` · planning cruise ${DJI_CRUISE_MS} m/s`}
-            </div>
-          </StepCard>
+    const rows = path.map((p, i) => {
+      const a = assessWaypoint(p, i);
+      const m = auditWaypointDomains({
+        p, prev: i > 0 ? path[i - 1] : null, next: path[i + 1] || null,
+        idx: i, pathLength: path.length, legM: a.legM, brg: a.brg,
+        baseElev, planAlt, minClearM: profMinClear, weather, wLimit,
+        platformClass, ewMode, camInfo, solarElev, start, areas: CRITICAL_AREAS,
+        elevationAt, radioLOS, gcsAntM: GCS_ANT_M, tallestPeakAMSL,
+      });
+      const cloudClearM = Math.round((weather.cloudBaseM || 1800) - a.agl);
+      const insideRed = a.nearestZone && a.nearestZone.margin < 0 && a.nearestZone.area.kind === "red";
+      const insideWarn = a.nearestZone && a.nearestZone.margin < 0 && a.nearestZone.area.kind !== "red";
+      const nearZone = a.nearestZone && a.nearestZone.margin >= 0 && a.nearestZone.margin < 1000;
+      const zoneTone = insideRed ? "bad" : (insideWarn || nearZone) ? "warn" : "good";
+      return { p, i, a, m, cloudClearM, insideRed, insideWarn, nearZone, zoneTone };
+    });
 
-          <StepCard n="3" title="Altitude" right={<span className={`text-[10px] font-mono ${altOK ? "text-good" : "text-bad"}`}>{altitudeM} / {drone.maxAlt} m</span>}>
-            <input type="range" min={Math.min(50, drone.maxAlt)} max={drone.maxAlt} step={10} value={altitudeM}
-              onChange={(e) => setAltitudeM(parseInt(e.target.value, 10))} className="w-full" />
-            <div className="text-[9px] text-slate-500 mt-1">Default altitude for new waypoints · climb + descent ≈ {fmtMin(energy.climbMin)} min of battery</div>
-          </StepCard>
+    const filtered = rows.filter(({ a, m, zoneTone }) => {
+      if (compareFilter === "issues") return a.overall !== "good" || zoneTone !== "good" || m.aeroLevel !== "good" || m.weatherLevel !== "good" || m.commsLevel !== "good" || m.isrLevel !== "good" || m.threatLevel !== "good";
+      if (compareFilter === "restricted") return zoneTone !== "good";
+      if (compareFilter === "diverted") return a.isDiverted;
+      if (compareFilter === "terrain") return a.clearStatus !== "good" || m.aeroLevel !== "good";
+      if (compareFilter === "weather") return a.weatherStatus !== "good" || m.weatherLevel !== "good";
+      if (compareFilter === "link") return a.los.status !== "clear" || m.commsLevel !== "good";
+      return true;
+    });
 
-          <StepCard n="4" title="Mission Date & Time">
-            <div className="grid grid-cols-2 gap-2">
-              <div><div className="text-[10px] uppercase text-slate-500 mb-1">Date</div>
-                <input type="date" value={missionDate} onChange={(e) => setMissionDate(e.target.value)} className="w-full bg-panelLight text-sm rounded-lg p-2 border border-white/10 text-white font-mono" /></div>
-              <div><div className="text-[10px] uppercase text-slate-500 mb-1">Time</div>
-                <input type="time" value={missionTime} onChange={(e) => setMissionTime(e.target.value)} className="w-full bg-panelLight text-sm rounded-lg p-2 border border-white/10 text-white font-mono" /></div>
-            </div>
-            <div className="flex items-center justify-between mt-2 gap-2">
-              <div className="text-[10px] text-slate-500 font-mono truncate">{missionWhen.toLocaleString("en-IN", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</div>
-              {bestWindow && bestWindow.hour !== missionWhen.getHours() && bestWindow.risk.score < wRisk.score && (
-                <button onClick={() => pickHour(bestWindow.hour)} className="text-[10px] text-good hover:underline flex-shrink-0">★ Use {pad(bestWindow.hour)}:00 (safer)</button>
-              )}
-            </div>
-          </StepCard>
+    const worstClear = rows.reduce((best, r) => (r.i > 0 && r.i < rows.length - 1 && (!best || r.a.agl < best.a.agl) ? r : best), null);
+    const maxDA = rows.length ? Math.max(...rows.map((r) => r.m.densityAltM)) : baseElev;
+    const safeRthRel = rows[0]?.m?.safeRthRelM ?? 150;
+    const safeRthAMSL = rows[0]?.m?.safeRthAMSL ?? Math.round(tallestPeakAMSL + 100);
+    const restrictedCount = rows.filter((r) => r.zoneTone !== "good").length;
+    const redCount = rows.filter((r) => r.insideRed).length;
+    const divertedCount = rows.filter((r) => r.a.isDiverted).length;
+    const issueCount = rows.filter(({ a, m, zoneTone }) => a.overall !== "good" || zoneTone !== "good" || m.threatLevel === "bad" || m.weatherLevel === "bad" || m.commsLevel === "bad").length;
 
-          <StepCard n="5" title="Weather" tone={ratingColor} right={<Pill color={ratingColor}>{wRisk.rating}</Pill>}>
-            <div className="grid grid-cols-3 gap-1.5 text-[10px] mb-3">
-              <WeatherCell label="Temp" value={`${weather.temp}°C`} />
-              <WeatherCell label="Wind" value={`${weather.wind} kt`} />
-              <WeatherCell label="Gust" value={`${weather.gust} kt`} />
-              <WeatherCell label="Rain" value={`${weather.rain} mm`} />
-              <WeatherCell label="Vis" value={`${weather.visibility} km`} />
-              <WeatherCell label="Cloud" value={`${weather.cloud}%`} />
-            </div>
-            <div className="mb-2"><Bar frac={wRisk.score / 100} color={ratingColor} /></div>
-            <div className="space-y-1">
-              {wRisk.reasons.map((r, i) => (
-                <div key={i} className="text-[10px] flex items-start gap-1.5">
-                  <span className={`mt-1 w-1.5 h-1.5 rounded-full flex-shrink-0 ${r.level === "good" ? "bg-good" : r.level === "warn" ? "bg-warn" : "bg-bad"}`} />
-                  <span className="text-slate-300">{r.text}</span>
-                </div>
-              ))}
-            </div>
-            <div className="text-[9px] text-slate-600 mt-2">{weather.source}</div>
-          </StepCard>
+    const badge = (lvl, txt) => (
+      <span className="inline-block text-[10px] font-bold px-1.5 py-0.5 rounded border" style={{
+        color: STATUS_COLOR[lvl] || "#94a3b8",
+        borderColor: `${STATUS_COLOR[lvl] || "#94a3b8"}66`,
+        background: `${STATUS_COLOR[lvl] || "#94a3b8"}20`,
+      }}>
+        {txt}
+      </span>
+    );
 
-          <StepCard n="6" title="Route — Start & End" right={
-            <button onClick={swapRoute} className="text-[10px] px-2 py-0.5 rounded border border-white/10 text-slate-300 hover:text-white hover:border-accent/50" title="Swap start and end">⇅ Swap</button>
-          }>
-            <PointPicker label="Start" color="#22c55e" siteId={startId} onSite={(v) => { setStartId(v); setFitNonce((n) => n + 1); }}
-              custom={customStart} onCustom={setCustomStart} picking={clickMode === "start"} onPick={() => setClickMode((m) => (m === "start" ? null : "start"))} />
-            <PointPicker label="End" color="#38bdf8" siteId={endId} onSite={(v) => { setEndId(v); setFitNonce((n) => n + 1); }}
-              custom={customEnd} onCustom={setCustomEnd} picking={clickMode === "end"} onPick={() => setClickMode((m) => (m === "end" ? null : "end"))} />
-            <div className="flex justify-between text-[10px] font-mono">
-              <span className="text-slate-500">Route distance</span><span className="text-white">{fmtKm(distanceM)}</span>
-            </div>
-            <div className="text-[9px] text-slate-500 mt-1">Tip: drag the S / E markers on the map to fine-tune — they switch to custom coordinates.</div>
-            {sameSite && <div className="text-[10px] text-bad mt-1">Start and end are the same point — add waypoints for a loop mission.</div>}
-          </StepCard>
-
-          <StepCard n="7" title="Waypoints & AI Planner" right={<span className="text-[10px] font-mono text-slate-400">{userPoints.length} yours · {detours.length} AI detours</span>}>
-            <div className="grid grid-cols-3 gap-1.5 mb-2">
-              <ActionBtn onClick={aiGenerate} disabled={!canPlan} title="Generate mission waypoints with the AI planner">◈ AI Generate</ActionBtn>
-              <ActionBtn active={clickMode === "wp"} onClick={() => setClickMode((m) => (m === "wp" ? null : "wp"))} title="Click the map to add points [W]">⌖ {clickMode === "wp" ? "Adding…" : "Add on map"}</ActionBtn>
-              <ActionBtn onClick={() => { setUserPoints([]); resetSim(); }} disabled={!userPoints.length}>✕ Clear all</ActionBtn>
-            </div>
-
-            <div className="flex gap-1.5 items-end mb-2">
-              <div className="flex-1"><div className="text-[9px] text-slate-500 mb-0.5">LAT</div>
-                <input value={newPt.lat} onChange={(e) => setNewPt((p) => ({ ...p, lat: e.target.value }))} onKeyDown={(e) => e.key === "Enter" && addManual()} inputMode="decimal" placeholder="32.7266"
-                  className="w-full bg-panelLight rounded-md px-2 py-1.5 border border-white/10 text-white font-mono text-[11px]" /></div>
-              <div className="flex-1"><div className="text-[9px] text-slate-500 mb-0.5">LNG</div>
-                <input value={newPt.lng} onChange={(e) => setNewPt((p) => ({ ...p, lng: e.target.value }))} onKeyDown={(e) => e.key === "Enter" && addManual()} inputMode="decimal" placeholder="74.8570"
-                  className="w-full bg-panelLight rounded-md px-2 py-1.5 border border-white/10 text-white font-mono text-[11px]" /></div>
-              <button onClick={addManual} className="px-3 py-1.5 rounded-md bg-good/20 text-good border border-good/40 text-[11px] font-black">+ Add</button>
-            </div>
-
-            <label className="flex items-center justify-between text-[10px] bg-panelLight rounded-lg px-2.5 py-2 border border-sky-400/20 mb-2 cursor-pointer">
-              <span className="text-slate-300"><b className="text-sky-300">AI auto re-plan</b> — re-optimise order & detours whenever you change points</span>
-              <input type="checkbox" checked={autoReplan} onChange={(e) => setAutoReplan(e.target.checked)} />
-            </label>
-            <label className={`flex items-center justify-between text-[10px] bg-panelLight rounded-lg px-2.5 py-2 border border-amber-400/20 mb-2 ${terrainInfo.heightmap && altRef === "takeoff" ? "cursor-pointer" : "opacity-50"}`}
-              title={!terrainInfo.heightmap ? "Needs the terrain heightmap" : altRef !== "takeoff" ? "Not needed in terrain-follow mode" : ""}>
-              <span className="text-slate-300"><b className="text-amber-300">⛰ Terrain bypass</b> — AI routes around ridges higher than cruise altitude</span>
-              <input type="checkbox" checked={terrainBypass} disabled={!terrainInfo.heightmap || altRef !== "takeoff"} onChange={(e) => setTerrainBypass(e.target.checked)} />
-            </label>
-
-            {userPoints.length === 0 && (
-              <div className="text-[10px] text-slate-500 text-center py-2">No waypoints yet — use AI Generate, type a lat/lng, or click the map.</div>
-            )}
-            <div className="space-y-1.5">
-              {userPoints.map((p, i) => (
-                <div key={p.uid} className={`rounded-lg border p-2 ${p.locked ? "border-good/40 bg-good/5" : p.source === "detour" ? "border-warn/30 bg-warn/5" : "border-white/10 bg-panelLight"}`}>
-                  <div className="flex items-center gap-1.5 mb-1.5">
-                    <span className="text-[10px] font-black font-mono text-white w-10">{routeIndex.get(p.uid) || "—"}</span>
-                    <span className="text-[8px] px-1.5 py-0.5 rounded font-bold" style={{ color: p.locked ? "#22c55e" : p.source === "detour" ? "#f59e0b" : "#94a3b8", border: "1px solid currentColor" }}>
-                      {p.locked ? "PINNED" : p.source === "detour" ? "DETOUR" : "AI"}
-                    </span>
-                    <div className="flex-1" />
-                    {!autoReplan && <>
-                      <button onClick={() => movePoint(p.uid, -1)} disabled={i === 0} className="text-slate-500 hover:text-white disabled:opacity-30 text-[11px] px-1" aria-label="Move up">▲</button>
-                      <button onClick={() => movePoint(p.uid, 1)} disabled={i === userPoints.length - 1} className="text-slate-500 hover:text-white disabled:opacity-30 text-[11px] px-1" aria-label="Move down">▼</button>
-                    </>}
-                    <button onClick={() => updatePoint(p.uid, { locked: !p.locked })} title={p.locked ? "Unpin (AI may drop it if unsafe)" : "Pin as must-visit"}
-                      className={`text-[11px] px-1 ${p.locked ? "text-good" : "text-slate-500 hover:text-white"}`}>📌</button>
-                    <button onClick={() => removePoint(p.uid)} className="text-slate-500 hover:text-bad text-[11px] px-1" aria-label="Delete point">✕</button>
-                  </div>
-                  <div className="grid grid-cols-[1fr_1fr_58px] gap-1.5">
-                    <NumIn value={p.lat} min={-90} max={90} onChange={(lat) => updatePoint(p.uid, { lat })} ariaLabel="Latitude" />
-                    <NumIn value={p.lng} min={-180} max={180} onChange={(lng) => updatePoint(p.uid, { lng })} ariaLabel="Longitude" />
-                    <NumIn value={p.alt} min={0} max={drone.maxAlt} onChange={(alt) => updatePoint(p.uid, { alt: Math.round(alt) })} ariaLabel="Altitude m" />
-                  </div>
-                  <select value={p.action} onChange={(e) => updatePoint(p.uid, { action: e.target.value })}
-                    className="mt-1.5 w-full bg-black/20 text-[10px] rounded-md px-1.5 py-1 border border-white/10 text-slate-200">
-                    {[...new Set([...ACTIONS, p.action])].map((a) => <option key={a} value={a}>{a}</option>)}
-                  </select>
-                </div>
-              ))}
-            </div>
-
-            {detours.length > 0 && (
-              <div className="mt-2 space-y-1">
-                <div className="text-[9px] uppercase text-warn tracking-wider">AI detours (auto)</div>
-                {detours.map((d) => (
-                  <div key={d.id} className="flex items-center gap-2 text-[10px] bg-warn/5 border border-warn/25 rounded-md px-2 py-1">
-                    <span className="font-mono text-warn w-9">{d.id}</span>
-                    <span className="text-slate-300 flex-1 truncate">{d.action}</span>
-                    <button onClick={() => pinDetour(d)} className="text-slate-400 hover:text-good" title="Pin as your own waypoint">📌</button>
+    const routeMatrixRows = [
+      {
+        label: "Overall Verdict",
+        sub: "GO / CAUTION / NO-GO",
+        render: ({ r }) => (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="px-2.5 py-1 rounded-md font-black text-[11px]" style={{ background: `${READY_COLOR[r.verdict]}25`, color: READY_COLOR[r.verdict], border: `1px solid ${READY_COLOR[r.verdict]}77` }}>
+              {r.verdict} · Risk {r.risk}/100
+            </span>
+            {r.id === suggested.recommendedId && <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-emerald-500/25 text-emerald-200 border border-emerald-400/50 font-black">★ RECOMMENDED</span>}
+          </div>
+        ),
+      },
+      {
+        label: "⛔ Restricted & Caution Airspace",
+        sub: "No-fly zones & safety buffers",
+        highlight: true,
+        render: ({ redZones, warnZones, nearZones }) => {
+          if (redZones.length) {
+            return (
+              <div className="p-2 rounded-lg bg-red-500/20 border border-red-500/70 space-y-1">
+                <div className="text-[10.5px] font-black text-red-300">⛔ RESTRICTED BREACH ({redZones.length})</div>
+                {redZones.map((z) => (
+                  <div key={z.area.name} className="text-[10px] text-red-200">
+                    • <b>{z.area.name}</b> — cuts {fmtKm(z.penetrationM)} inside no-fly zone
                   </div>
                 ))}
               </div>
-            )}
-
-            <div className="mt-2 rounded-lg bg-black/25 border border-sky-400/20 p-2">
-              <div className="text-[9px] uppercase tracking-wider text-sky-300 font-black mb-1">◈ AI planner log</div>
-              {terrain.strike && altRef === "takeoff" && (
-                <button onClick={applyTerrainFix} className="w-full mb-1.5 text-[10px] font-black px-2 py-1.5 rounded-md bg-red-500/15 border border-red-500/50 text-red-300 hover:bg-red-500/25">
-                  ⛰ Terrain impact — auto-raise altitudes to clear by {minClearM} m
-                </button>
-              )}
-              {aiLog.map((l, i) => (
-                <div key={i} className="text-[10px] flex items-start gap-1.5 py-0.5">
-                  <span className="mt-1 w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: STATUS_COLOR[l.level] }} />
-                  <span className="text-slate-300">{l.text}</span>
+            );
+          }
+          if (warnZones.length || nearZones.length) {
+            return (
+              <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-400/60 space-y-1">
+                <div className="text-[10px] font-black text-amber-300">
+                  ⚠ {warnZones.length ? `CAUTION ZONE (${warnZones.length})` : `NEAR RESTRICTED (${nearZones.length})`}
                 </div>
-              ))}
+                {[...warnZones, ...nearZones].slice(0, 2).map((z) => (
+                  <div key={z.area.name} className="text-[10px] text-amber-100">
+                    • <b>{z.area.name}</b> ({z.penetrationM != null ? `${fmtKm(z.penetrationM)} inside` : `+${fmtKm(z.clearanceM)} clear`})
+                  </div>
+                ))}
+              </div>
+            );
+          }
+          return (
+            <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-400/40 text-emerald-300 text-[10px] font-bold">
+              ✓ ALL CLEAR — Outside all restricted &amp; caution zones
             </div>
-          </StepCard>
-
-          <StepCard n="8" title="Pre-flight Checklist" tone={checksDone === CHECKLIST.length ? "#22c55e" : undefined} right={<span className="text-[10px] font-mono text-slate-400">{checksDone}/{CHECKLIST.length}</span>}>
-            <div className="mb-2"><Bar frac={checksDone / CHECKLIST.length} color={checksDone === CHECKLIST.length ? "#22c55e" : "#f59e0b"} /></div>
-            <div className="space-y-1">
-              {CHECKLIST.map((item, i) => (
-                <label key={item} className="flex items-center gap-2 text-[11px] cursor-pointer select-none py-0.5 group">
-                  <input type="checkbox" checked={checks[i]} onChange={() => setChecks((c) => c.map((v, j) => (j === i ? !v : v)))} className="accent-green-500" />
-                  <span className={checks[i] ? "text-slate-500 line-through" : "text-slate-200 group-hover:text-white"}>{item}</span>
-                </label>
-              ))}
+          );
+        },
+      },
+      {
+        label: "🌧 Detailed Weather & Cloud",
+        sub: "Temp at alt, snow/icing, rain, vis, cloud margin",
+        render: ({ r, cloudClearM }) => (
+          <div className="space-y-1 text-[10px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {badge(r.icing?.level || "good", `${r.coldestC?.toFixed(1) ?? weather.temp}°C · ${r.icing?.label || "No Icing"}`)}
+              {badge(cloudClearM <= 0 ? "bad" : cloudClearM < 150 ? "warn" : "good", cloudClearM > 0 ? `☁ +${cloudClearM}m below clouds` : "⚠ IN CLOUD")}
             </div>
-            <div className="flex gap-2 mt-2">
-              <button onClick={() => setChecks(CHECKLIST.map(() => true))} className="text-[10px] text-accent hover:underline">Mark all</button>
-              <button onClick={() => setChecks(CHECKLIST.map(() => false))} className="text-[10px] text-slate-500 hover:underline">Clear</button>
+            <div className="text-slate-300">
+              {weather.rain > 0 ? `Rain/Snow: ${weather.rain} mm/h` : "Dry (0 mm/h)"} · Visibility: <b>{weather.vis} km</b> · Cloud base ~{weather.cloudBaseM || 1800} m
             </div>
-          </StepCard>
-
-          <div className="sticky bottom-0 pt-1 pb-1 bg-gradient-to-t from-black/60 to-transparent">
-            <button onClick={mainAction} disabled={!canPlan}
-              className="w-full py-3 rounded-xl bg-good text-slatebase font-black text-sm disabled:opacity-40 disabled:cursor-not-allowed hover:bg-good/90 transition shadow-lg shadow-good/30">
-              {wRisk.rating === "NO-GO" ? "⚠ No-Go — Weather Unsafe" : !start || !end ? "Set valid start & end" : userPoints.length ? "◈ AI Re-plan & Apply  [G]" : "◈ AI Generate Waypoints  [G]"}
-            </button>
           </div>
-        </aside>
+        ),
+      },
+      {
+        label: "💨 Detailed Wind, Rotors & Tunneling",
+        sub: "Speed/gust vs limit, windward/leeward, gorge Venturi",
+        render: ({ m }) => m ? (
+          <div className="space-y-1 text-[10px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {badge(weather.gust > wLimit.kt ? "bad" : weather.wind > wLimit.kt * 0.7 ? "warn" : "good", `${weather.wind}/${weather.gust} kt ${compass16(weather.windDir ?? 280)} (Limit ${wLimit.kt} kt)`)}
+            </div>
+            <div className="text-slate-200 font-semibold">{m.weather.headline}</div>
+            <div className="text-slate-400">{m.weather.detail}</div>
+          </div>
+        ) : "—",
+      },
+      {
+        label: "Distance, Time & Battery",
+        sub: "Flight duration & Bingo reserve",
+        render: ({ r }) => (
+          <div className="font-mono text-[10.5px]">
+            <div className="text-white font-bold">{fmtKm(r.distanceM)} · {fmtMin(r.flightMin)}</div>
+            <div style={{ color: r.battRemainPct < 10 ? "#ef4444" : r.battRemainPct < BINGO_PCT ? "#f59e0b" : "#22c55e" }}>
+              Finish Battery: <b>{Math.round(r.battRemainPct)}%</b> {r.extraM > 50 ? `(+${fmtKm(r.extraM)} detour)` : "(Straight track)"}
+            </div>
+          </div>
+        ),
+      },
+      {
+        label: "Altitude & Why It Changes",
+        sub: "Climb / descent reasoning & camera detail",
+        render: ({ r }) => (
+          <div className="space-y-1 text-[10px]">
+            <div className="font-mono text-sky-200 font-bold">{r.minWpAlt === r.maxWpAlt ? `${r.cruiseAlt} m rel` : `${r.minWpAlt}–${r.maxWpAlt} m rel`} · Camera {r.gsdCm.toFixed(1)} cm/px</div>
+            <div className="text-slate-300 leading-snug">{r.reasons.altitude}</div>
+          </div>
+        ),
+      },
+      {
+        label: "1 · Aerodynamics & High-Alt",
+        sub: "Density alt, ceiling, step-climb",
+        render: ({ m }) => m ? (<div className="space-y-1">{badge(m.aero.level, m.aero.headline)}<div className="text-[10px] text-slate-300">{m.aero.detail}</div></div>) : "—",
+      },
+      {
+        label: "3 · Comms, Relay & EW/GPS",
+        sub: "RF masking, relay UAS, multipath/INS",
+        render: ({ m }) => m ? (<div className="space-y-1">{badge(m.comms.level, m.comms.headline)}<div className="text-[10px] text-slate-300">{m.comms.detail}</div></div>) : "—",
+      },
+      {
+        label: "4 · ISR Sensor Geometry",
+        sub: "Grazing angle, glare/shadow, standoff",
+        render: ({ m }) => m ? (<div className="space-y-1">{badge(m.isr.level, m.isr.headline)}<div className="text-[10px] text-slate-300">{m.isr.detail}</div></div>) : "—",
+      },
+      {
+        label: "5 · Threat, Safe RTH & Ditching",
+        sub: "Ridge AD, RTH > peak, recovery zones",
+        render: ({ m }) => m ? (<div className="space-y-1">{badge(m.threat.level, m.threat.headline)}<div className="text-[10px] text-slate-300">{m.threat.detail}</div></div>) : "—",
+      },
+    ];
 
-        {/* ───────── RIGHT — MAP + ANALYSIS ───────── */}
-        <section className="lg:col-span-8 h-full flex flex-col gap-3 min-h-0">
-          {mapExpanded && <div className="fixed inset-0 z-[940] bg-black/75 backdrop-blur-sm dma-noprint" onClick={() => setMapExpanded(false)} />}
-          {mapExpanded && <div className="flex-1 min-h-0 glass rounded-xl grid place-items-center text-[11px] text-slate-500 border border-dashed border-white/10">Map is open in the expanded view · Esc to return</div>}
-          <div className={mapExpanded
-            ? "fixed inset-3 md:inset-6 z-[950] glass rounded-2xl p-3 flex flex-col border border-accent/30 shadow-[0_0_60px_rgba(34,197,94,.15)]"
-            : "glass rounded-xl p-3 flex-1 flex flex-col min-h-0"}
-            style={mapExpanded ? { background: "rgba(4,13,8,0.97)" } : undefined}>
-            <div className="flex items-center justify-between mb-2 flex-shrink-0 gap-2 flex-wrap">
-              <h3 className="text-[12px] font-black text-good uppercase tracking-wider flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-good dma-blink" /> {view === "3d" ? "3D Terrain Fly-through" : "Live Route Map"}
-                {autoReplan && <Pill color="#38bdf8">AI AUTO-PLAN</Pill>}
-                {terrain.strike && <Pill color="#ef4444" blink>TERRAIN IMPACT</Pill>}
-              </h3>
-              <div className="flex items-center gap-2 text-[10px] dma-noprint">
-                <div className="flex rounded-lg border border-white/10 overflow-hidden">
-                  {[["2d", "◫ 2D Map"], ["3d", "⛰ 3D Terrain"]].map(([v, l]) => (
-                    <button key={v} onClick={() => setView(v)}
-                      className={`px-2.5 py-1 font-bold transition ${view === v ? "bg-accent text-slatebase" : "text-slate-300 hover:bg-white/5"}`}>{l}</button>
+    return (
+      <div className="fixed inset-0 z-[1200] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setCompareOpen(false)}>
+        <div className="w-full max-w-[1320px] max-h-[91vh] bg-[#070f1c] border border-sky-400/35 rounded-2xl shadow-2xl flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+          <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3 flex-wrap">
+              <div>
+                <div className="text-[13px] font-black text-sky-300 tracking-wide">MISSION COMPARISON MATRIX · 3 ROUTES &amp; ALL WAYPOINTS</div>
+                <div className="text-[10.5px] text-slate-400">
+                  Restricted Zones · Detailed Weather &amp; Cloud · Wind/Rotors/Venturi · Density Alt · Comms/EW · ISR · Threat &amp; Safe RTH
+                </div>
+              </div>
+              <div className="flex rounded-lg border border-sky-400/40 overflow-hidden text-[11px] font-black">
+                <button onClick={() => setCompareTab("routes")}
+                  className={`px-3 py-1.5 transition ${compareTab === "routes" ? "bg-sky-500/30 text-white" : "text-slate-400 hover:text-white"}`}>
+                  🧭 Compare All 3 Routes
+                </button>
+                <button onClick={() => setCompareTab("waypoints")}
+                  className={`px-3 py-1.5 transition ${compareTab === "waypoints" ? "bg-sky-500/30 text-white" : "text-slate-400 hover:text-white"}`}>
+                  📍 Compare All Waypoints ({path.length})
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <select value={platformClass} onChange={(e) => setPlatformClass(e.target.value)}
+                className="bg-[#0c172a] border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-sky-200 font-bold" title="UAS Platform Class">
+                {Object.values(PLATFORM_CLASSES).map((pc) => <option key={pc.id} value={pc.id}>{pc.label}</option>)}
+              </select>
+              <select value={ewMode} onChange={(e) => setEwMode(e.target.value)}
+                className="bg-[#0c172a] border border-white/15 rounded-lg px-2.5 py-1 text-[11px] text-amber-200 font-bold" title="RF / GPS Contest Environment">
+                {Object.values(EW_MODES).map((ew) => <option key={ew.id} value={ew.id}>{ew.label}</option>)}
+              </select>
+              <button onClick={() => setCompareOpen(false)} className="px-2.5 py-1 rounded-lg border border-white/10 text-slate-300 hover:text-white text-xs">✕ Close</button>
+            </div>
+          </div>
+
+          <div className="px-5 py-2.5 grid grid-cols-2 md:grid-cols-6 gap-2 border-b border-white/10 bg-white/[0.02]">
+            <MiniStat
+              k="⛔ Restricted Zones"
+              v={redCount ? `${redCount} NO-FLY BREACH` : restrictedCount ? `${restrictedCount} Caution/Near` : "ALL CLEAR"}
+              c={redCount ? "#ef4444" : restrictedCount ? "#f59e0b" : "#22c55e"}
+            />
+            <MiniStat
+              k="💨 Wind / Gust"
+              v={`${weather.wind}/${weather.gust} kt ${compass16(weather.windDir ?? 280)}`}
+              c={weather.gust > wLimit.kt ? "#ef4444" : weather.wind > wLimit.kt * 0.7 ? "#f59e0b" : "#38bdf8"}
+            />
+            <MiniStat
+              k="🌧 Weather / Cloud"
+              v={`${weather.rain > 0 ? `${weather.rain}mm` : "Dry"} · ☁ ${weather.cloudBaseM || 1800}m`}
+              c={weather.rain >= 3 ? "#ef4444" : weather.rain > 0 ? "#f59e0b" : "#22c55e"}
+            />
+            <MiniStat k="Max Density Alt" v={`${maxDA} m (${PLATFORM_CLASSES[platformClass]?.short})`} c={maxDA > 3500 ? "#f59e0b" : "#38bdf8"} />
+            <MiniStat k="Lowest Terrain Clr" v={worstClear ? `${Math.round(worstClear.a.agl)} m (${worstClear.p.id})` : "—"} c={worstClear ? STATUS_COLOR[worstClear.a.clearStatus] : "#94a3b8"} />
+            <MiniStat k="Safe Lost-Link RTH" v={`≥ ${safeRthRel}m rel (${safeRthAMSL}m)`} c="#38bdf8" />
+          </div>
+
+          {compareTab === "routes" ? (
+            <div className="flex-1 overflow-auto p-4 space-y-3">
+              <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-3 py-2">
+                <b>Advisor Recommendation:</b> {suggested.recommendWhy} · <b>Ditching ({PLATFORM_CLASSES[platformClass]?.short}):</b> {PLATFORM_CLASSES[platformClass]?.ditchNote}.
+              </div>
+
+              <table className="w-full text-left border-collapse text-[11px]">
+                <thead className="sticky top-0 bg-[#070f1c] border-b border-white/10 z-10">
+                  <tr>
+                    <th className="py-2.5 px-3 w-[225px] text-[10px] uppercase tracking-wider text-slate-400">Comparison Factor</th>
+                    {routeAudits.map(({ r }) => {
+                      const isAct = r.id === routeProfile;
+                      return (
+                        <th key={r.id} className="py-2.5 px-3 align-top">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-black" style={{ color: r.color }}>{r.icon} {r.label}</span>
+                            {isAct && <span className="text-[9px] px-1.5 py-0.5 rounded bg-sky-500/25 text-sky-200 border border-sky-400/50">ACTIVE</span>}
+                          </div>
+                          <div className="text-[10px] font-normal text-slate-400 mt-0.5">{r.tagline}</div>
+                        </th>
+                      );
+                    })}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/5">
+                  {routeMatrixRows.map((row) => (
+                    <tr key={row.label} className={`${row.highlight ? "bg-red-500/[0.04]" : "hover:bg-white/[0.02]"} align-top`}>
+                      <td className="py-3 px-3 bg-white/[0.015]">
+                        <div className={`font-black ${row.highlight ? "text-red-300" : "text-slate-200"}`}>{row.label}</div>
+                        {row.sub && <div className="text-[9.5px] text-slate-400 mt-0.5">{row.sub}</div>}
+                      </td>
+                      {routeAudits.map((ra) => (
+                        <td key={ra.r.id} className="py-3 px-3 border-l border-white/5">{row.render(ra)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                  <tr className="bg-white/[0.02]">
+                    <td className="py-3 px-3 font-black text-slate-400 uppercase text-[10px]">Select Route</td>
+                    {routeAudits.map(({ r }) => {
+                      const isAct = r.id === routeProfile;
+                      return (
+                        <td key={r.id} className="py-3 px-3 border-l border-white/5">
+                          <button
+                            onClick={() => { applySuggestedRoute(r); setCompareOpen(false); }}
+                            className="w-full py-2 rounded-lg text-[11px] font-black border transition"
+                            style={{ background: isAct ? `${r.color}30` : `${r.color}18`, borderColor: `${r.color}88`, color: "#fff" }}
+                          >
+                            {isAct ? "✓ Active — Re-apply Route" : `Select ${r.shortLabel} Route`}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <>
+              <div className="px-5 py-2 border-b border-white/10 flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1 flex-wrap">
+                  {[
+                    ["overview", "User View"],
+                    ["aero", "1 · Aero & DA"],
+                    ["weather", "2 · Weather & Wind"],
+                    ["comms", "3 · Comms & EW"],
+                    ["isr", "4 · ISR Optics"],
+                    ["threat", "5 · Threat & RTH"],
+                    ["technical", "Technical"],
+                  ].map(([k, lbl]) => (
+                    <button key={k} onClick={() => setCompareDomain(k)}
+                      className={`text-[10px] font-bold px-2.5 py-1 rounded-md border transition ${compareDomain === k ? "bg-sky-500/25 border-sky-400/60 text-sky-200" : "border-white/10 text-slate-400 hover:text-white"}`}>{lbl}</button>
                   ))}
                 </div>
-                {view === "2d" && <>
-                  <label className="flex items-center gap-1 text-slate-400 cursor-pointer"><input type="checkbox" checked={showZones} onChange={(e) => setShowZones(e.target.checked)} /> Zones</label>
-                  <label className="flex items-center gap-1 text-slate-400 cursor-pointer"><input type="checkbox" checked={showRange} onChange={(e) => setShowRange(e.target.checked)} /> Range ring</label>
-                </>}
-                <span className="text-slate-500 font-mono hidden xl:inline">{CRITICAL_AREAS.length} zones · {weather.condition}</span>
-                {mapExpanded && terrain.available && path.length > 1 && (
-                  <button onClick={() => setShowStrip((v) => !v)} className={`px-2 py-1 rounded-lg border font-bold ${showStrip ? "border-accent/50 text-accent bg-accent/10" : "border-white/10 text-slate-300"}`}>⛰ Profile</button>
-                )}
-                <button onClick={() => setMapExpanded((v) => !v)} title={mapExpanded ? "Close expanded view [Esc]" : "Expand map [F]"}
-                  className="px-2.5 py-1 rounded-lg border border-white/15 text-slate-200 hover:text-white hover:border-accent/60 hover:bg-accent/10 font-bold transition">
-                  {mapExpanded ? "✕ Close" : "⛶ Expand"}
-                </button>
-              </div>
-            </div>
-            <div className={`flex-1 min-h-0 relative rounded-xl overflow-hidden ${view === "2d" ? "dma-scanline" : ""} ${clickMode && view === "2d" ? "dma-picking" : ""}`}>
-              {view === "3d" ? (
-                <Suspense fallback={<div className="h-full grid place-items-center text-[12px] text-slate-400">Loading 3D engine…</div>}>
-                  <div className="absolute inset-0">
-                  <MissionTerrain3D path={path} analysis={terrain} simFrac={simFrac} playing={playing} crashed={crashed} altitudeM={altitudeM}
-                    onMovePoint={(uid, ll) => updatePoint(uid, ll)}
-                    onMoveStart={(ll) => { setStartId("CUSTOM"); setCustomStart(ll); }}
-                    onMoveEnd={(ll) => { setEndId("CUSTOM"); setCustomEnd(ll); }}
-                    onAddPoint={(ll) => addPoint(ll)} />
-                  </div>
-                </Suspense>
-              ) : (
-              <MissionMap path={path} waypoints={waypoints} geoHits={geoHits} weather={weather} rangeRing={energy.roundTripRadiusM}
-                start={start} end={end} simPos={simPos} simTrail={simTrail} showZones={showZones} showRange={showRange}
-                clickMode={clickMode} onMapPick={onMapPick} fitKey={fitKey} expanded={mapExpanded}
-                coverage={terrainInfo.ready ? terrainInfo.bounds : null} terrain={terrain}
-                onMoveStart={(ll) => { setStartId("CUSTOM"); setCustomStart(ll); }}
-                onMoveEnd={(ll) => { setEndId("CUSTOM"); setCustomEnd(ll); }}
-                onMovePoint={(uid, ll) => updatePoint(uid, ll)} />
-              )}
 
-              {/* Map edit toolbar */}
-              {view === "2d" && <div className="absolute top-3 left-14 z-[500] glass rounded-lg p-1 border border-white/10 flex items-center gap-1 dma-noprint">
-                {[["start", "S Start", "#22c55e"], ["end", "E End", "#38bdf8"], ["wp", "+ Waypoint", "#4ade80"]].map(([m, label, c]) => (
-                  <button key={m} onClick={() => setClickMode((cur) => (cur === m ? null : m))}
-                    className="text-[10px] font-bold px-2 py-1 rounded-md border transition"
-                    style={clickMode === m ? { background: `${c}30`, borderColor: c, color: c } : { borderColor: "transparent", color: "#cbd5e1" }}>
-                    {label}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    ["all", `All (${rows.length})`],
+                    ["restricted", `⛔ Restricted (${restrictedCount})`],
+                    ["issues", `Flags (${issueCount})`],
+                    ["diverted", `Diverted (${divertedCount})`],
+                    ["weather", "Weather/Wind"],
+                    ["link", "Link/EW"],
+                  ].map(([k, lbl]) => (
+                    <button key={k} onClick={() => setCompareFilter(k)}
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition ${
+                        compareFilter === k
+                          ? (k === "restricted" ? "bg-red-500/25 border-red-400 text-red-200" : "bg-emerald-500/20 border-emerald-400/60 text-emerald-200")
+                          : "border-white/10 text-slate-400 hover:text-white"
+                      }`}>{lbl}</button>
+                  ))}
+                  <button onClick={() => { setAltitudeM((a) => Math.min(drone.maxAlt || 500, Number(a) + 50)); showToast("Raised cruise altitude +50 m", "good"); }}
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-sky-400/40 bg-sky-500/10 text-sky-200">+50m Alt</button>
+                  <button onClick={aiReplanCommit}
+                    className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-emerald-400/40 bg-emerald-500/10 text-emerald-200">⚡ Re-plan</button>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-auto p-4">
+                <table className="w-full text-left border-collapse text-[11px]">
+                  <thead className="sticky top-0 bg-[#070f1c] text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/10 z-10">
+                    {compareDomain === "overview" && (
+                      <tr>
+                        <th className="py-2 px-2">Waypoint</th>
+                        <th className="py-2 px-2">Path &amp; Altitude</th>
+                        <th className="py-2 px-2 text-red-300">⛔ Restricted / Airspace</th>
+                        <th className="py-2 px-2">🌧 Weather &amp; Cloud</th>
+                        <th className="py-2 px-2">💨 Wind &amp; Rotors</th>
+                        <th className="py-2 px-2">Link · Batt · RTH</th>
+                        <th className="py-2 px-2">Quick Actions</th>
+                      </tr>
+                    )}
+                    {compareDomain === "aero" && (
+                      <tr>
+                        <th className="py-2 px-2">Point</th><th className="py-2 px-2">AGL / AMSL</th><th className="py-2 px-2">Density Altitude</th>
+                        <th className="py-2 px-2">Burn &amp; Climb Penalty</th><th className="py-2 px-2">Turn Radius</th>
+                        <th className="py-2 px-2">Ceiling Margin</th><th className="py-2 px-2">Step-Climb Ingress</th>
+                      </tr>
+                    )}
+                    {compareDomain === "weather" && (
+                      <tr>
+                        <th className="py-2 px-2">Point</th><th className="py-2 px-2">Wind (Head / Cross / Gust)</th><th className="py-2 px-2">Mountain Waves / Rotors</th>
+                        <th className="py-2 px-2">Valley Wind Tunneling</th><th className="py-2 px-2">Temp · Snow/Icing · Rain</th><th className="py-2 px-2">Cloud Clearance &amp; Abort</th>
+                      </tr>
+                    )}
+                    {compareDomain === "comms" && (
+                      <tr>
+                        <th className="py-2 px-2">Point</th><th className="py-2 px-2">RF Terrain Masking</th><th className="py-2 px-2">Airborne Relay Position</th>
+                        <th className="py-2 px-2">GPS Multipath / Canyon</th><th className="py-2 px-2">Required Navigation Mode</th>
+                      </tr>
+                    )}
+                    {compareDomain === "isr" && (
+                      <tr>
+                        <th className="py-2 px-2">Point</th><th className="py-2 px-2">GSD &amp; Swath</th><th className="py-2 px-2">Look / Grazing Angle</th>
+                        <th className="py-2 px-2">Shadow &amp; Snow Glare</th><th className="py-2 px-2">Standoff Orbit Guidance</th>
+                      </tr>
+                    )}
+                    {compareDomain === "threat" && (
+                      <tr>
+                        <th className="py-2 px-2">Point</th><th className="py-2 px-2">Ridge-Line AD / MANPADS</th><th className="py-2 px-2">Safe Lost-Link RTH</th>
+                        <th className="py-2 px-2">Emergency Ditching / Recovery</th><th className="py-2 px-2">Arrival Batt</th>
+                      </tr>
+                    )}
+                    {compareDomain === "technical" && (
+                      <tr>
+                        <th className="py-2 px-2">ID / Type</th><th className="py-2 px-2">Coords / MGRS</th><th className="py-2 px-2">Leg / Brg</th>
+                        <th className="py-2 px-2">AMSL / AGL</th><th className="py-2 px-2">Head / Cross</th><th className="py-2 px-2">Temp / Rain</th><th className="py-2 px-2">LOS / ETA / Batt</th>
+                      </tr>
+                    )}
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {filtered.map(({ p, i, a, m, cloudClearM, insideRed, insideWarn, nearZone }) => {
+                      const wpt = wpType(p);
+                      const isEditable = p.id !== "START" && p.id !== "END" && p.uid;
+                      const rowHighlight = insideRed
+                        ? "bg-red-500/15 border-l-4 border-l-red-500"
+                        : (insideWarn || nearZone)
+                          ? "bg-amber-500/10 border-l-4 border-l-amber-400"
+                          : "hover:bg-white/[0.03]";
+
+                      const ptCell = (
+                        <td className="py-2.5 px-2 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: insideRed ? "#ef4444" : STATUS_COLOR[a.overall] }} />
+                            <span className="font-black text-white">{p.id === "START" ? "LP" : p.id === "END" ? "LZ" : p.id}</span>
+                            <span className="text-[9px] px-1 py-0.5 rounded bg-white/10 text-slate-300 font-mono">{wpt.code}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">{p.action || wpt.name}</div>
+                        </td>
+                      );
+
+                      if (compareDomain === "aero") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top`}>
+                            {ptCell}
+                            <td className="py-2.5 px-2 font-mono">{Math.round(a.agl)} m / {Math.round(a.flightAMSL)} m</td>
+                            <td className="py-2.5 px-2 font-mono">{badge(m.aeroLevel, `${m.densityAltM} m DA`)}</td>
+                            <td className="py-2.5 px-2 font-mono text-slate-200">+{m.burnPenaltyPct}% burn · −{m.climbRatePenaltyPct}% climb</td>
+                            <td className="py-2.5 px-2 font-mono text-slate-300">{m.turnRadiusM} m radius</td>
+                            <td className="py-2.5 px-2 font-mono" style={{ color: m.ceilingMarginM < 250 ? "#ef4444" : "#22c55e" }}>+{m.ceilingMarginM} m</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-200">{m.stepClimbNeeded ? "⚠ Spiraling valley step-climb needed" : "Direct climb OK"}</td>
+                          </tr>
+                        );
+                      }
+                      if (compareDomain === "weather") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top`}>
+                            {ptCell}
+                            <td className="py-2.5 px-2 font-mono text-[10px]">
+                              <div className="text-white font-bold">{weather.wind}/{weather.gust} kt ({compass16(weather.windDir ?? 280)})</div>
+                              <div className="text-slate-300">{a.headKt >= 0 ? "Headwind" : "Tailwind"} {Math.round(Math.abs(a.headKt))} kt · Crosswind {Math.round(a.crossKt)} kt</div>
+                            </td>
+                            <td className="py-2.5 px-2">{badge(m.waveRotor, m.waveLabel)}</td>
+                            <td className="py-2.5 px-2">{badge(m.tunneling, m.tunnelLabel)}</td>
+                            <td className="py-2.5 px-2 space-y-1">
+                              <div>{badge(a.icing.level, `${a.tempC.toFixed(1)}°C · ${a.icing.label}`)}</div>
+                              <div className="text-[10px] text-slate-300">{weather.rain > 0 ? `🌧 Rain ${weather.rain} mm/h` : "Dry"} · Vis {weather.vis} km</div>
+                            </td>
+                            <td className="py-2.5 px-2 text-[10px]">
+                              {badge(cloudClearM <= 0 ? "bad" : cloudClearM < 150 ? "warn" : "good", cloudClearM > 0 ? `+${cloudClearM}m below cloud` : "⚠ IN CLOUD")}
+                              <div className="text-slate-400 mt-1">Lower-alt abort ≤ {Math.round(m.abortAltRel)} m rel</div>
+                            </td>
+                          </tr>
+                        );
+                      }
+                      if (compareDomain === "comms") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top`}>
+                            {ptCell}
+                            <td className="py-2.5 px-2">{badge(m.los.status === "blocked" ? "bad" : m.los.status === "marginal" ? "warn" : "good", `${m.los.status.toUpperCase()}${m.los.margin != null && m.los.margin < 500 ? ` (${Math.round(m.los.margin)}m)` : ""}`)}</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-200">{m.needsRelay ? `Orbit Relay UAS / Aerostat ≥ ${Math.round(m.relayElevNeeded)} m AMSL` : "Direct GCS link sufficient"}</td>
+                            <td className="py-2.5 px-2">{badge(m.multipathLevel, m.multipathLevel === "bad" ? "High Canyon/EW" : m.multipathLevel === "warn" ? "Moderate" : "Low")}</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-200">{m.navMode}</td>
+                          </tr>
+                        );
+                      }
+                      if (compareDomain === "isr") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top`}>
+                            {ptCell}
+                            <td className="py-2.5 px-2 font-mono">{a.gsdCm.toFixed(1)} cm/px · {fmtKm(a.swathM)}</td>
+                            <td className="py-2.5 px-2">{badge(m.valleyMasked ? "bad" : m.grazingDeg < 20 ? "warn" : "good", `${m.grazingDeg}° ${m.valleyMasked ? "(Ridge Masked)" : "Clear"}`)}</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-200">{m.glareLabel}</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-300">{m.standoffRec}</td>
+                          </tr>
+                        );
+                      }
+                      if (compareDomain === "threat") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top`}>
+                            {ptCell}
+                            <td className="py-2.5 px-2">{badge(m.threatLevel, m.threatLabel)}</td>
+                            <td className="py-2.5 px-2 font-mono text-sky-200">≥ {m.safeRthRelM} m rel ({m.safeRthAMSL} m AMSL)</td>
+                            <td className="py-2.5 px-2 text-[10px] text-slate-200">{m.ditchQuality}</td>
+                            <td className="py-2.5 px-2 font-mono" style={{ color: STATUS_COLOR[a.battStatus] }}>🔋 {Math.round(a.battArrival)}%</td>
+                          </tr>
+                        );
+                      }
+                      if (compareDomain === "technical") {
+                        return (
+                          <tr key={`${p.id}_${i}`} className={`${rowHighlight} font-mono text-[10px]`}>
+                            <td className="py-2 px-2 text-white font-bold">{p.id} <span className="text-slate-400">({wpt.code})</span></td>
+                            <td className="py-2 px-2 text-slate-300"><div>{p.lat.toFixed(5)}, {p.lng.toFixed(5)}</div><div className="text-slate-500">{toMGRS(p.lat, p.lng, 4)}</div></td>
+                            <td className="py-2 px-2 text-slate-300">{fmtKm(a.legM)} · {String(Math.round(a.brg)).padStart(3, "0")}°</td>
+                            <td className="py-2 px-2" style={{ color: STATUS_COLOR[a.clearStatus] }}>{Math.round(a.flightAMSL)} m / {Math.round(a.agl)} m</td>
+                            <td className="py-2 px-2 text-slate-300">{a.headKt >= 0 ? "+" : ""}{a.headKt.toFixed(1)} / {a.crossKt.toFixed(1)} kt</td>
+                            <td className="py-2 px-2" style={{ color: STATUS_COLOR[a.icing.level] }}>{a.tempC.toFixed(1)}°C · {weather.rain} mm/h</td>
+                            <td className="py-2 px-2 text-slate-300">{a.los.status.toUpperCase()} · +{fmtMin(a.etaMin)} · {Math.round(a.battArrival)}%</td>
+                          </tr>
+                        );
+                      }
+
+                      // Default: User View with highlighted Restricted Areas, Weather & Wind
+                      return (
+                        <tr key={`${p.id}_${i}`} className={`${rowHighlight} align-top text-[10px]`}>
+                          {ptCell}
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            <div>{i === 0 ? badge("info", "Launch Origin") : a.isDiverted ? badge("warn", `Diverted ${fmtKm(a.devM)}`) : badge("good", `Straight · ${fmtKm(a.legM)}`)}</div>
+                            <div className="font-mono mt-1 font-bold" style={{ color: STATUS_COLOR[a.clearStatus] }}>
+                              {Math.round(a.agl)} m AGL <span className="text-slate-400 font-normal">({Math.round(a.flightAMSL)} m AMSL)</span>
+                            </div>
+                            <div className="text-slate-400 text-[9.5px]">DA {m.densityAltM} m (+{m.burnPenaltyPct}% burn)</div>
+                          </td>
+
+                          <td className="py-2.5 px-2 min-w-[170px]">
+                            {insideRed ? (
+                              <div className="p-1.5 rounded bg-red-500/25 border border-red-500/80 text-red-200">
+                                <div className="font-black text-red-300">⛔ NO-FLY BREACH</div>
+                                <div>{a.nearestZone.area.name} ({fmtKm(-a.nearestZone.margin)} inside)</div>
+                              </div>
+                            ) : insideWarn ? (
+                              <div className="p-1.5 rounded bg-amber-500/20 border border-amber-400/70 text-amber-100">
+                                <div className="font-black text-amber-300">⚠ INSIDE CAUTION ZONE</div>
+                                <div>{a.nearestZone.area.name} ({fmtKm(-a.nearestZone.margin)} inside)</div>
+                              </div>
+                            ) : nearZone ? (
+                              <div className="p-1.5 rounded bg-amber-500/15 border border-amber-400/50 text-amber-200">
+                                <div className="font-bold text-amber-300">Near {a.nearestZone.area.name}</div>
+                                <div>+{fmtKm(a.nearestZone.margin)} clear</div>
+                              </div>
+                            ) : (
+                              <div className="text-emerald-300 font-semibold">
+                                ✓ Clear of Restricted Zones
+                                {a.nearestZone && <div className="text-[9.5px] text-slate-400 font-normal">Nearest: {a.nearestZone.area.name} (+{fmtKm(a.nearestZone.margin)})</div>}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="py-2.5 px-2 min-w-[165px]">
+                            <div className="flex items-center gap-1 flex-wrap">
+                              {badge(a.icing.level, `${a.tempC.toFixed(1)}°C · ${a.icing.label}`)}
+                            </div>
+                            <div className="mt-1 text-slate-200">
+                              {weather.rain > 0 ? `🌧 Rain ${weather.rain} mm/h` : "Dry (0 mm/h)"} · Vis {weather.vis} km
+                            </div>
+                            <div className="mt-0.5 font-semibold" style={{ color: STATUS_COLOR[cloudClearM <= 0 ? "bad" : cloudClearM < 150 ? "warn" : "good"] }}>
+                              ☁ {cloudClearM > 0 ? `+${cloudClearM} m below clouds` : `⚠ IN CLOUD (${cloudClearM} m)`}
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-2 min-w-[175px]">
+                            <div className="font-mono font-bold" style={{ color: weather.gust > wLimit.kt ? "#ef4444" : "#e2e8f0" }}>
+                              {weather.wind}/{weather.gust} kt from {compass16(weather.windDir ?? 280)}
+                            </div>
+                            <div className="text-slate-300 mt-0.5">
+                              {i > 0 ? `${a.headKt >= 0 ? "Headwind" : "Tailwind"} ${Math.round(Math.abs(a.headKt))} kt · Cross ${Math.round(a.crossKt)} kt` : "Launch surface wind"}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1 flex-wrap">
+                              {m.waveRotor !== "good" && badge(m.waveRotor, m.waveLabel)}
+                              {m.tunneling !== "good" && badge(m.tunneling, m.tunnelLabel)}
+                              {m.waveRotor === "good" && m.tunneling === "good" && <span className="text-emerald-400/90 text-[9.5px]">{m.waveLabel}</span>}
+                            </div>
+                          </td>
+
+                          <td className="py-2.5 px-2 whitespace-nowrap font-mono">
+                            <div style={{ color: a.los.status === "blocked" ? "#ef4444" : a.los.status === "marginal" ? "#f59e0b" : "#22c55e" }}>
+                              {m.needsRelay ? `Relay ≥${Math.round(m.relayElevNeeded)}m` : `RF ${a.los.status.toUpperCase()}`}
+                            </div>
+                            <div style={{ color: STATUS_COLOR[a.battStatus] }}>🔋 {Math.round(a.battArrival)}% · {a.gsdCm.toFixed(1)}cm/px</div>
+                            <div className="text-[9.5px] text-sky-300">RTH ≥ {m.safeRthRelM}m rel</div>
+                          </td>
+
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            <div className="flex flex-col gap-1">
+                              <button onClick={() => { setSelectedWpId(p.id); setCompareOpen(false); }}
+                                className="px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200 hover:bg-sky-500/25 font-bold">Why?</button>
+                              {isEditable && (a.clearStatus !== "good" || cloudClearM <= 0) && (
+                                <button onClick={() => updatePoint(p.uid, { alt: Math.min(drone.maxAlt || 500, (p.alt ?? planAlt) + Math.max(40, Math.ceil((profMinClear - a.agl) / 10) * 10)) })}
+                                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-amber-200">Raise Alt</button>
+                              )}
+                              {isEditable && (
+                                <button onClick={() => removePoint(p.uid)}
+                                  className="px-2 py-0.5 rounded bg-red-500/15 border border-red-400/40 text-red-300">Remove</button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {!filtered.length && (
+                      <tr><td colSpan={7} className="py-8 text-center text-slate-400">No waypoints match this filter.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  /* ═══ ELEVATION PROFILE SVG ════════════════════════════════════════════════ */
+  const renderElevationProfile = () => {
+    if (!showProfileChart || !terrain.available || !terrain.samples?.length) return null;
+    const S = terrain.samples;
+    const W = 760, H = 96, padX = 28, padY = 10;
+    const maxD = Math.max(1, S[S.length - 1].distM || distanceM || 1);
+    let minE = Infinity, maxE = -Infinity;
+    for (const s of S) {
+      if (s.ground != null) { minE = Math.min(minE, s.ground); maxE = Math.max(maxE, s.ground); }
+      if (s.flight != null) { minE = Math.min(minE, s.flight); maxE = Math.max(maxE, s.flight); }
+    }
+    if (!isFinite(minE) || !isFinite(maxE)) return null;
+    minE = Math.floor((minE - 30) / 50) * 50;
+    maxE = Math.ceil((maxE + 40) / 50) * 50;
+    const spanE = Math.max(50, maxE - minE);
+    const sx = (d) => padX + (d / maxD) * (W - padX * 2);
+    const sy = (e) => H - padY - ((e - minE) / spanE) * (H - padY * 2);
+
+    const gndPts = S.filter((s) => s.ground != null).map((s) => `${sx(s.distM).toFixed(1)},${sy(s.ground).toFixed(1)}`).join(" ");
+    const fltPts = S.filter((s) => s.flight != null).map((s) => `${sx(s.distM).toFixed(1)},${sy(s.flight).toFixed(1)}`).join(" ");
+    const gndPoly = `${sx(0)},${H - padY} ${gndPts} ${sx(maxD)},${H - padY}`;
+    const droneX = sx(simFrac * maxD);
+    const droneY = simProfile?.flight != null ? sy(simProfile.flight) : sy(minE + spanE * 0.6);
+
+    return (
+      <div className="bg-[#060d19]/95 border-t border-white/10 px-3 py-1.5 flex items-center gap-3 dma-noprint">
+        <div className="text-[10px] font-mono text-slate-400 w-[125px] flex-shrink-0 leading-tight">
+          <div className="text-sky-300 font-black">TERRAIN PROFILE</div>
+          <div>Min clr: <span style={{ color: terrain.strike ? "#ef4444" : terrain.minClearM < profMinClear ? "#f59e0b" : "#22c55e" }}>
+            {terrain.strike ? "IMPACT" : `${Math.round(terrain.minClearM ?? 0)} m`}
+          </span></div>
+          <div>Peak: {Math.round(maxE - 40)} m</div>
+        </div>
+        <svg viewBox={`0 0 ${W} ${H}`} className="flex-1 h-[74px] w-full overflow-visible">
+          <polygon points={gndPoly} fill="rgba(56,189,248,0.14)" />
+          <polyline points={gndPts} fill="none" stroke="#64748b" strokeWidth="1.6" />
+          <polyline points={fltPts} fill="none" stroke={terrain.strike ? "#ef4444" : "#22c55e"} strokeWidth="2" strokeDasharray="4 3" />
+          {terrain.strike && (
+            <circle cx={sx(terrain.strike.distM || 0)} cy={sy(terrain.strike.elev || terrain.strike.ground || minE)} r="4.5" fill="#ef4444" stroke="#fff" strokeWidth="1" />
+          )}
+          {simActive && <circle cx={droneX} cy={droneY} r="4" fill="#38bdf8" stroke="#fff" strokeWidth="1.2" />}
+        </svg>
+        <button onClick={() => setShowProfileChart(false)} className="text-slate-500 hover:text-white text-xs px-1" title="Hide profile">✕</button>
+      </div>
+    );
+  };
+
+  /* ═══ RENDER ═══════════════════════════════════════════════════════════════ */
+  const layer = MAP_LAYERS[mapLayer] || MAP_LAYERS.sat;
+  const readyColor = READY_COLOR[readiness.verdict] || "#22c55e";
+
+  return (
+    <div className="h-[calc(100vh-56px)] w-full flex flex-col bg-[#040912] text-slate-100 overflow-hidden select-none">
+      <style>{`
+        .dma-dot{background:none;border:none}
+        .dma-hit{width:40px;height:40px;display:grid;place-items:center;cursor:grab}
+        .dma-hit.fixed{cursor:pointer}
+        .dma-site{width:24px;height:24px;border-radius:9999px;background:var(--c);color:#04101c;font-weight:900;font-size:11px;display:grid;place-items:center;border:2px solid #fff;box-shadow:0 0 12px var(--c)}
+        .dma-wp{width:22px;height:22px;border-radius:9999px;background:#081222;color:var(--c);border:2px solid var(--c);font-weight:900;font-size:10px;display:grid;place-items:center;box-shadow:0 0 10px rgba(0,0,0,.7)}
+        .dma-wp.locked{background:var(--c);color:#04101c}
+        .dma-drone{width:36px;height:36px;display:grid;place-items:center;position:relative}
+        .dma-drone span{position:absolute;inset:4px;border-radius:9999px;border:2px solid #38bdf8;animation:dma-p 1.4s infinite}
+        .dma-drone b{color:#38bdf8;font-size:16px;text-shadow:0 0 8px #38bdf8}
+        .dma-strike{width:34px;height:34px;display:grid;place-items:center;position:relative}
+        .dma-strike span{position:absolute;inset:3px;border-radius:9999px;border:2px solid #ef4444;background:rgba(239,68,68,.25);animation:dma-p 1s infinite}
+        .dma-strike b{color:#fff;font-size:13px;position:relative}
+        @keyframes dma-p{0%{transform:scale(.85);opacity:1}100%{transform:scale(1.45);opacity:0}}
+        @media print{.dma-noprint{display:none!important}}
+      `}</style>
+
+      {/* ── TOP COMMAND BAR ── */}
+      <header className="h-12 px-3 bg-[#07101f] border-b border-white/10 flex items-center justify-between gap-2 flex-shrink-0 dma-noprint">
+        <div className="flex items-center gap-2 min-w-0">
+          <button onClick={() => setLeftOpen((v) => !v)}
+            className="px-2.5 py-1 rounded-lg border border-white/15 text-[11px] font-bold text-slate-200 hover:border-sky-400/60 hover:text-sky-200 transition"
+            title="Toggle planning panel (H)">
+            {leftOpen ? "◂ Panel" : "▸ Panel"}
+          </button>
+          <button onClick={backToPlanSetup}
+            className="px-2.5 py-1 rounded-lg border border-white/15 text-[11px] font-bold text-slate-300 hover:text-white hover:border-sky-400/50 transition">
+            ← Plan Setup
+          </button>
+          <div className="hidden md:flex items-center gap-2 pl-2 border-l border-white/10 text-[11px] truncate">
+            <span className="px-2 py-0.5 rounded font-black text-[10px]" style={{ background: `${readyColor}25`, color: readyColor, border: `1px solid ${readyColor}66` }}>
+              {readiness.verdict}
+            </span>
+            <span className="font-bold text-white truncate">{missionType?.name}</span>
+            <span className="text-slate-500">·</span>
+            <span className="text-sky-300 font-semibold truncate">{drone?.name}</span>
+            <span className="text-slate-500">·</span>
+            <span className="font-mono text-slate-300">{fmtKm(distanceM)} · {fmtMin(energy.flightMin)} · 🔋 {Math.round(energy.battRemainPct)}%</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px]">
+          <div className="flex rounded-lg border border-white/15 overflow-hidden">
+            {[["2d", "2D Map"], ["3d", "3D Terrain"]].map(([k, lbl]) => (
+              <button key={k} onClick={() => setView(k)}
+                className={`px-2.5 py-1 font-bold transition ${view === k ? "bg-sky-500/25 text-sky-200" : "text-slate-300 hover:text-white"}`}>{lbl}</button>
+            ))}
+          </div>
+          {view === "3d" && (
+            <button onClick={() => setCamFeedOpen((v) => !v)}
+              className={`px-2.5 py-1 rounded-lg border font-bold transition ${camFeedOpen ? "border-sky-400/60 text-sky-200 bg-sky-500/15" : "border-white/15 text-slate-300 hover:text-white"}`}>
+              🎥 Drone cam
+            </button>
+          )}
+          <button onClick={() => setRoutesModalOpen(true)}
+            className="px-2.5 py-1 rounded-lg border border-emerald-400/50 bg-emerald-500/15 text-emerald-200 font-bold hover:bg-emerald-500/25 transition">
+            🧭 3 Routes
+          </button>
+          <button onClick={() => setCompareOpen(true)}
+            className="px-2.5 py-1 rounded-lg border border-sky-400/40 bg-sky-500/10 text-sky-200 font-bold hover:bg-sky-500/20 transition">
+            📊 Compare ({path.length})
+          </button>
+          <button onClick={() => setBriefOpen(true)}
+            className="px-2.5 py-1 rounded-lg border border-white/15 text-slate-200 font-bold hover:border-sky-400/50 transition">
+            📋 Brief
+          </button>
+          <button onClick={() => setSavedOpen(true)}
+            className="px-2.5 py-1 rounded-lg border border-white/15 text-slate-200 font-bold hover:border-sky-400/50 transition">
+            💾
+          </button>
+        </div>
+      </header>
+
+      {/* ── MAIN WORKSPACE ── */}
+      <div className="flex-1 flex min-h-0 relative">
+        {leftOpen && (
+          <aside className="w-[335px] flex-shrink-0 h-full bg-[#060d19] border-r border-white/10 overflow-y-auto p-3 space-y-3 dma-noprint">
+            <Section title="01 · Mission & Platform">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <Lbl>Mission Type</Lbl>
+                  <select value={missionTypeId} onChange={(e) => setMissionTypeId(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white">
+                    {MISSION_TYPES.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <Lbl>Platform</Lbl>
+                  <select value={droneId} onChange={(e) => setDroneId(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white">
+                    {ALL_PLATFORMS.map((p) => <option key={p.id} value={p.id}>{p.isDJI ? `DJI · ${p.name}` : p.name}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                <div>
+                  <Lbl>UAS Class</Lbl>
+                  <select value={platformClass} onChange={(e) => setPlatformClass(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[10px] text-sky-200 font-semibold">
+                    {Object.values(PLATFORM_CLASSES).map((pc) => <option key={pc.id} value={pc.id}>{pc.short}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <Lbl>RF / GPS Airspace</Lbl>
+                  <select value={ewMode} onChange={(e) => setEwMode(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[10px] text-amber-200 font-semibold">
+                    {Object.values(EW_MODES).map((ew) => <option key={ew.id} value={ew.id}>{ew.short}</option>)}
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2 mt-2">
+                {!drone?.isDJI && (
+                  <div>
+                    <Lbl>Payload ({payloadKg} kg)</Lbl>
+                    <input type="range" min="0" max={drone?.payload || 5} step="0.5" value={payloadKg} onChange={(e) => setPayloadKg(Number(e.target.value))} className="w-full accent-sky-400" />
+                  </div>
+                )}
+                <div className={drone?.isDJI ? "col-span-2" : ""}>
+                  <Lbl>Cruise Alt ({planAlt} m {altRef})</Lbl>
+                  <input type="range" min="30" max={drone?.maxAlt || 500} step="10" value={altitudeM} onChange={(e) => setAltitudeM(Number(e.target.value))} className="w-full accent-sky-400" />
+                </div>
+              </div>
+            </Section>
+
+            <Section title="02 · Route & Sites">
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <Lbl>Launch (Start)</Lbl>
+                  <select value={startId} onChange={(e) => setStartId(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white">
+                    {launchSites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    <option value="CUSTOM">Custom Lat/Lng</option>
+                  </select>
+                </div>
+                <div>
+                  <Lbl>Landing (End)</Lbl>
+                  <select value={endId} onChange={(e) => setEndId(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded-lg px-2 py-1.5 text-[11px] text-white">
+                    {launchSites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    <option value="CUSTOM">Custom Lat/Lng</option>
+                  </select>
+                </div>
+              </div>
+              {startId === "CUSTOM" && (
+                <div className="grid grid-cols-2 gap-1.5 mt-1.5">
+                  <input type="number" step="0.001" value={customStart.lat} onChange={(e) => setCustomStart((c) => ({ ...c, lat: Number(e.target.value) }))} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono" placeholder="Start Lat" />
+                  <input type="number" step="0.001" value={customStart.lng} onChange={(e) => setCustomStart((c) => ({ ...c, lng: Number(e.target.value) }))} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono" placeholder="Start Lng" />
+                </div>
+              )}
+              {endId === "CUSTOM" && (
+                <div className="grid grid-cols-2 gap-1.5 mt-1.5">
+                  <input type="number" step="0.001" value={customEnd.lat} onChange={(e) => setCustomEnd((c) => ({ ...c, lat: Number(e.target.value) }))} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono" placeholder="End Lat" />
+                  <input type="number" step="0.001" value={customEnd.lng} onChange={(e) => setCustomEnd((c) => ({ ...c, lng: Number(e.target.value) }))} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono" placeholder="End Lng" />
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-1.5 mt-2">
+                {Object.entries(PROFILES).map(([k, pr]) => (
+                  <button key={k} onClick={() => setRouteProfile(k)}
+                    className={`px-2 py-1.5 rounded-lg border text-[10px] font-bold transition ${routeProfile === k ? "bg-sky-500/20 border-sky-400/60 text-sky-200" : "border-white/10 text-slate-400 hover:text-white"}`}>
+                    {pr.icon} {pr.label}
                   </button>
                 ))}
-                <span className="w-px h-4 bg-white/10" />
-                <button onClick={() => setFitNonce((n) => n + 1)} className="text-[10px] font-bold px-2 py-1 rounded-md text-slate-300 hover:text-white" title="Fit route in view">⤢ Fit</button>
-              </div>}
-              {pickHint && view === "2d" && (
-                <div className="absolute top-14 left-1/2 -translate-x-1/2 z-[500] text-[11px] font-bold px-3 py-1.5 rounded-full bg-sky-500/20 border border-sky-400/50 text-sky-200 dma-blink pointer-events-none">
-                  {pickHint}
+              </div>
+              <button onClick={() => { setCompareTab("routes"); setCompareOpen(true); }}
+                className="w-full mt-2 py-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/10 text-emerald-200 text-[10px] font-bold hover:bg-emerald-500/20 transition">
+                🧭 Compare 3 Routes &amp; Restricted Zones
+              </button>
+            </Section>
+
+            <Section title={`03 · Waypoints (${optimized.waypoints.length})`}>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button onClick={aiGenerate}
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-sky-500/20 border border-sky-400/60 text-sky-200 text-[11px] font-black hover:bg-sky-500/30 transition">
+                  ✦ AI Generate
+                </button>
+                <button onClick={() => setAddMode((v) => !v)}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition ${addMode ? "bg-emerald-500/25 border-emerald-400 text-emerald-200" : "border-white/15 text-slate-300"}`}>
+                  {addMode ? "Click Map…" : "+ Pin"}
+                </button>
+                {userPoints.length > 0 && (
+                  <button onClick={() => setUserPoints([])}
+                    className="px-2 py-1.5 rounded-lg border border-white/10 text-[11px] text-slate-400 hover:text-red-300">Clear</button>
+                )}
+              </div>
+              <div className="flex items-center justify-between gap-2 mt-2 text-[10px]">
+                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input type="checkbox" checked={autoReplan} onChange={(e) => setAutoReplan(e.target.checked)} className="accent-sky-400" /> Auto re-plan
+                </label>
+                <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                  <input type="checkbox" checked={terrainBypass} onChange={(e) => setTerrainBypass(e.target.checked)} className="accent-sky-400" /> Terrain bypass
+                </label>
+              </div>
+              <div className="mt-1.5">
+                <Lbl>Min Terrain Clearance ({profMinClear} m)</Lbl>
+                <input type="range" min="30" max="150" step="10" value={minClearM} onChange={(e) => setMinClearM(Number(e.target.value))} className="w-full accent-sky-400" />
+              </div>
+
+              <div className="mt-2 space-y-1.5 max-h-[210px] overflow-y-auto pr-0.5">
+                {optimized.waypoints.map((wp, wi) => {
+                  const pathIdx = path.findIndex((x) => x.id === wp.id);
+                  const a = pathIdx >= 0 ? assessWaypoint(wp, pathIdx) : null;
+                  return (
+                    <div key={wp.uid || `${wp.id}_${wi}`} className="p-2 rounded-lg bg-[#0b1628] border border-white/10 text-[10px]">
+                      <div className="flex items-center justify-between gap-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: a ? STATUS_COLOR[a.overall] : "#22c55e" }} />
+                          <span className="font-black text-white">{wp.id}</span>
+                          <span className={`text-[9px] px-1.5 py-0.5 rounded ${a?.isDiverted ? "bg-amber-500/20 text-amber-300" : "bg-emerald-500/15 text-emerald-300"}`}>
+                            {a?.isDiverted ? `Diverted ${fmtKm(a.devM)}` : "Straight"}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button onClick={() => setSelectedWpId(wp.id)} className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 hover:bg-sky-500/25 font-bold">Why?</button>
+                          {wp.uid && (
+                            <>
+                              <button onClick={() => updatePoint(wp.uid, { locked: !wp.locked })} className="px-1 text-slate-400 hover:text-white" title="Lock/unlock">{wp.locked ? "🔒" : "🔓"}</button>
+                              <button onClick={() => removePoint(wp.uid)} className="px-1 text-slate-400 hover:text-red-400" title="Remove">✕</button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 mt-1.5">
+                        {wp.uid ? (
+                          <>
+                            <select value={wp.action || "Waypoint"} onChange={(e) => updatePoint(wp.uid, { action: e.target.value })}
+                              className="flex-1 bg-[#07101f] border border-white/10 rounded px-1.5 py-0.5 text-[10px] text-slate-200">
+                              {ACTIONS.map((ac) => <option key={ac} value={ac}>{ac}</option>)}
+                            </select>
+                            <input type="number" value={wp.alt ?? planAlt} step="10" min="20" max={drone?.maxAlt || 500}
+                              onChange={(e) => updatePoint(wp.uid, { alt: Number(e.target.value) })}
+                              className="w-16 bg-[#07101f] border border-white/10 rounded px-1.5 py-0.5 text-[10px] font-mono text-right" />
+                            <span className="text-slate-500">m</span>
+                          </>
+                        ) : (
+                          <span className="text-slate-400 truncate">{wp.action} · {wp.alt ?? planAlt} m</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {!optimized.waypoints.length && (
+                  <div className="text-[10px] text-slate-500 text-center py-3 border border-dashed border-white/10 rounded-lg">
+                    Direct straight flight · Click <b>AI Generate</b> or <b>+ Pin</b> to add waypoints
+                  </div>
+                )}
+              </div>
+
+              {optimized.log?.length > 0 && (
+                <div className="mt-2 space-y-1">
+                  {optimized.log.map((l, i) => (
+                    <div key={i} className="text-[10px] flex items-start gap-1.5 text-slate-300">
+                      <span className="w-1.5 h-1.5 rounded-full mt-1.5 flex-shrink-0" style={{ background: STATUS_COLOR[l.level] || "#38bdf8" }} />
+                      <span>{l.text}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Section>
+
+            <Section title="04 · Time, Weather & Camera">
+              <div className="grid grid-cols-2 gap-1.5">
+                <input type="date" value={missionDate} onChange={(e) => setMissionDate(e.target.value)} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono text-white" />
+                <input type="time" value={missionTime} onChange={(e) => setMissionTime(e.target.value)} className="bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] font-mono text-white" />
+              </div>
+              <div className="flex items-center gap-1.5 mt-2">
+                <select value={weatherPresetId} onChange={(e) => {
+                  const id = e.target.value;
+                  setWeatherPresetId(id);
+                  const w = WEATHER_PRESETS.find((x) => x.id === id);
+                  if (w) { setWeather(w); setWeatherSrc("Preset"); }
+                }} className="flex-1 bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] text-white">
+                  {WEATHER_PRESETS.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+                </select>
+                <button onClick={fetchLiveWeather} className="px-2 py-1 rounded border border-sky-400/40 bg-sky-500/10 text-sky-200 text-[10px] font-bold hover:bg-sky-500/20">↻ Live</button>
+              </div>
+              <div className="grid grid-cols-3 gap-1 mt-1.5 text-[10px] font-mono">
+                <MiniStat k="Temp" v={`${weather.temp}°C`} />
+                <MiniStat k="Wind" v={`${weather.wind}/${weather.gust} kt`} c={weather.gust > wLimit.kt ? "#ef4444" : "#38bdf8"} />
+                <MiniStat k="Rain/Vis" v={`${weather.rain}mm · ${weather.vis}k`} c={weather.rain >= 3 ? "#ef4444" : weather.rain > 0 ? "#f59e0b" : "#22c55e"} />
+              </div>
+              <div className="text-[9px] text-slate-500 mt-1">Source: {weatherSrc} · Solar elev {solarElev.toFixed(1)}° ({isNight ? "Night" : "Day"})</div>
+
+              {hourly24.length > 0 && (
+                <div className="mt-2">
+                  <Lbl>24h Flyability Window</Lbl>
+                  <div className="grid grid-cols-12 gap-0.5 mt-1">
+                    {hourly24.slice(0, 12).map((h, i) => (
+                      <div key={i} title={`${h.time} · ${h.wind} kt · ${h.rain} mm`} className="text-center">
+                        <div className="h-3 rounded-sm" style={{ background: STATUS_COLOR[h.score] }} />
+                        <div className="text-[8px] text-slate-500 font-mono">{h.hour}</div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
-              {/* Telemetry HUD */}
-              <div className="absolute top-3 right-3 z-[500] glass rounded-lg px-3 py-2 border border-sky-400/30 font-mono text-[10px] w-[190px] pointer-events-none">
-                <div className={`font-black tracking-widest text-[9px] mb-1 ${crashed ? "text-red-400 dma-blink" : "text-sky-400"}`}>
-                  TELEMETRY {crashed ? "💥 IMPACT" : simActive ? (playing ? "● LIVE SIM" : "❚❚ PAUSED") : "· STANDBY"}
+              <div className="grid grid-cols-2 gap-1.5 mt-2">
+                <div>
+                  <Lbl>Light Mode</Lbl>
+                  <select value={lightMode} onChange={(e) => setLightMode(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] text-white">
+                    <option value="auto">Auto ({isNight ? "Night" : "Day"})</option>
+                    <option value="day">Daylight</option>
+                    <option value="night">Night</option>
+                  </select>
                 </div>
-                <HudRow k="ALT" v={`${simPos ? simPos.alt : 0} m ${altRef === "takeoff" ? "rel" : "AGL"}`} />
-                {terrain.available && <>
-                  <HudRow k="AMSL" v={simProfile?.flight != null ? `${Math.round(simProfile.flight)} m` : "—"} />
-                  <HudRow k="CLR" v={simProfile?.clear != null ? `${Math.round(simProfile.clear)} m` : "—"}
-                    c={simProfile?.clear == null ? undefined : simProfile.clear < 0 ? "#ef4444" : simProfile.clear < minClearM ? "#f59e0b" : undefined} />
-                </>}
-                <HudRow k="GS" v={`${energy.groundKmh.toFixed(0)} km/h`} />
-                <HudRow k="DIST" v={`${fmtKm(simFrac * distanceM)} / ${fmtKm(distanceM)}`} />
-                <HudRow k="T+" v={`${fmtMin(simElapsedMin)}  ETA ${fmtMin(energy.requiredMin - simElapsedMin)}`} />
-                <HudRow k="NEXT" v={simPos?.nextId ?? "—"} />
-                <div className="flex justify-between mt-1"><span className="text-slate-500">BATT</span><span style={{ color: simBatteryPct < 25 ? "#ef4444" : simBatteryPct < 40 ? "#f59e0b" : "#22c55e" }}>{simBatteryPct.toFixed(0)}%</span></div>
-                <Bar frac={simBatteryPct / 100} color={simBatteryPct < 25 ? "#ef4444" : simBatteryPct < 40 ? "#f59e0b" : "#22c55e"} />
-              </div>
-
-              {/* Simulation controls */}
-              <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-[500] glass rounded-full px-3 py-1.5 border border-white/10 flex items-center gap-2 dma-noprint">
-                <button onClick={toggleSim} disabled={path.length < 2} className="w-8 h-8 rounded-full bg-sky-500/20 border border-sky-400/50 text-sky-300 hover:bg-sky-500/30 disabled:opacity-40" title="Play / pause [Space]">{playing ? "❚❚" : "▶"}</button>
-                <button onClick={resetSim} className="w-7 h-7 rounded-full border border-white/10 text-slate-400 hover:text-white text-xs" title="Reset [R]">↺</button>
-                <input type="range" min={0} max={1} step={0.001} value={simFrac} onChange={(e) => { setPlaying(false); setSimFrac(parseFloat(e.target.value)); }} className="w-40" aria-label="Simulation position" />
-                <select value={simSpeed} onChange={(e) => setSimSpeed(Number(e.target.value))} className="bg-transparent text-[10px] text-slate-300 font-mono border border-white/10 rounded px-1 py-0.5">
-                  {[30, 60, 120, 300, 600].map((s) => <option key={s} value={s} className="bg-slate-900">{s}×</option>)}
-                </select>
-              </div>
-            </div>
-
-            {/* Expanded view: mission strip with terrain profile + key numbers */}
-            {mapExpanded && showStrip && (
-              <div className="mt-3 flex-shrink-0 grid md:grid-cols-[1fr_260px] gap-3 dma-noprint">
-                <div className="h-[130px] bg-black/30 rounded-lg border border-white/5 p-1">
-                  {terrain.available && path.length > 1
-                    ? <TerrainProfile analysis={terrain} simD={simFrac * distanceM} crashed={crashed} />
-                    : <Empty text="Terrain profile needs the heightmap and a route." />}
+                <div>
+                  <Lbl>Camera</Lbl>
+                  <select value={camMode} onChange={(e) => setCamMode(e.target.value)} className="w-full bg-[#0c172a] border border-white/10 rounded px-2 py-1 text-[10px] text-white">
+                    <option value="auto">Auto ({camInfo.camKey})</option>
+                    <option value="day">EO Wide (Normal)</option>
+                    <option value="zoom">EO Zoom</option>
+                    <option value="thermal">IR Thermal</option>
+                  </select>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 content-start">
-                  <Summary label="Readiness" value={readiness.status} color={READY_COLOR[readiness.status]} sub={`${readiness.score}/100`} />
-                  <Summary label="Distance" value={fmtKm(distanceM)} color="#22c55e" sub={`${waypoints.length} waypoints`} />
-                  <Summary label="Flight time" value={fmtMin(energy.requiredMin)} color={toneColor(energy.status)} sub={`of ${fmtMin(energy.availableMin)}`} />
-                  <Summary label="Min clearance" value={terrain.minClear != null ? `${Math.round(terrain.minClear)} m` : "—"}
-                    color={terrain.strike ? "#ef4444" : terrainLow ? "#f59e0b" : "#22c55e"} sub={terrain.strike ? "terrain impact" : "terrain"} />
+              </div>
+              {activeProfile.camera && (
+                <div className="mt-1.5">
+                  <Lbl>Target GSD ({targetGsd.toFixed(1)} cm/px)</Lbl>
+                  <input type="range" min="1" max="15" step="0.5" value={targetGsd} onChange={(e) => setTargetGsd(Number(e.target.value))} className="w-full accent-purple-400" />
+                </div>
+              )}
+            </Section>
+
+            <Section title={`05 · Readiness & Checklist (${checksDone}/${activeChecks.length})`}>
+              <div className="space-y-1 mb-2">
+                {readiness.reasons.map((r, i) => (
+                  <div key={i} className="text-[10px] flex items-start gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full mt-1.5 flex-shrink-0" style={{ background: STATUS_COLOR[r.level] }} />
+                    <span className="text-slate-200">{r.text}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-1 max-h-[150px] overflow-y-auto">
+                {activeChecks.map((item) => (
+                  <label key={item} className="flex items-start gap-1.5 text-[10px] text-slate-300 cursor-pointer">
+                    <input type="checkbox" checked={!!checks[item]} onChange={(e) => setChecks((c) => ({ ...c, [item]: e.target.checked }))} className="mt-0.5 accent-emerald-400" />
+                    <span className={checks[item] ? "line-through text-slate-500" : ""}>{item}</span>
+                  </label>
+                ))}
+              </div>
+            </Section>
+          </aside>
+        )}
+
+        {/* RIGHT STAGE: 2D MAP OR 3D TERRAIN + DOCKED DRONE CAM */}
+        <main className="flex-1 flex flex-col min-w-0 relative">
+          <div className="flex-1 relative min-h-0">
+            {view === "2d" ? (
+              <>
+                <MapContainer
+                  center={[start?.lat ?? 32.73, start?.lng ?? 74.86]}
+                  zoom={11}
+                  className="h-full w-full bg-[#060d18]"
+                  zoomControl={false}
+                >
+                  <TileLayer url={layer.url} attribution={layer.attr} maxNativeZoom={layer.maxNativeZoom} maxZoom={20} />
+                  <MapBridge mapRef={mapRef} addMode={addMode} onAdd={addPoint} />
+
+                  {terrainBounds && (
+                    <Rectangle
+                      bounds={[[terrainBounds.south, terrainBounds.west], [terrainBounds.north, terrainBounds.east]]}
+                      pathOptions={{ color: "#22d3ee", weight: 1.5, dashArray: "6 6", fillOpacity: 0.02 }}
+                    />
+                  )}
+
+                  {CRITICAL_AREAS.map((a) => (
+                    <Circle
+                      key={a.id || a.name}
+                      center={[a.lat, a.lng]}
+                      radius={a.radiusM}
+                      pathOptions={{
+                        color: a.kind === "red" ? "#ef4444" : a.kind === "yellow" ? "#f59e0b" : "#38bdf8",
+                        weight: 1.5,
+                        fillOpacity: a.kind === "red" ? 0.18 : 0.1,
+                      }}
+                    >
+                      <Popup>
+                        <div className="text-xs">
+                          <div className="font-bold">{a.name}</div>
+                          <div>{zoneKindLabel(a.kind)} · Radius {fmtKm(a.radiusM)}</div>
+                        </div>
+                      </Popup>
+                    </Circle>
+                  ))}
+
+                  {start && end && (
+                    <Polyline positions={[[start.lat, start.lng], [end.lat, end.lng]]} pathOptions={{ color: "#94a3b8", weight: 1, opacity: 0.35, dashArray: "4 6" }} />
+                  )}
+
+                  {/* Alternative suggested routes (click any dashed track to switch) */}
+                  {suggested.routes.filter((r) => r.id !== routeProfile && r.path.length > 1).map((r) => (
+                    <Polyline
+                      key={`alt_${r.id}`}
+                      positions={r.path.map((p) => [p.lat, p.lng])}
+                      pathOptions={{ color: r.color, weight: 2.5, opacity: 0.45, dashArray: "6 8" }}
+                      eventHandlers={{ click: () => applySuggestedRoute(r) }}
+                    >
+                      <Popup>
+                        <div className="text-xs max-w-[240px]">
+                          <div className="font-bold">{r.label} ({r.verdict})</div>
+                          <div>{fmtKm(r.distanceM)} · {fmtMin(r.flightMin)} · 🔋 {Math.round(r.battRemainPct)}%</div>
+                          <div className="mt-1 text-slate-600">{r.reasons.altitude}</div>
+                        </div>
+                      </Popup>
+                    </Polyline>
+                  ))}
+
+                  {/* Active Route Polyline */}
+                  {path.length > 1 && (
+                    <Polyline
+                      positions={path.map((p) => [p.lat, p.lng])}
+                      pathOptions={{ color: terrain.strike ? "#ef4444" : activeProfile.color, weight: 3.5, opacity: 0.92 }}
+                    />
+                  )}
+
+                  {start && (
+                    <Marker position={[start.lat, start.lng]} icon={startIcon} draggable
+                      eventHandlers={{ dragend: (e) => { const ll = e.target.getLatLng(); setStartId("CUSTOM"); setCustomStart({ lat: +ll.lat.toFixed(6), lng: +ll.lng.toFixed(6), name: "Custom Start" }); } }}>
+                      <Popup><b>Launch (LP)</b><br />{start.name}</Popup>
+                    </Marker>
+                  )}
+                  {end && (
+                    <Marker position={[end.lat, end.lng]} icon={endIcon} draggable
+                      eventHandlers={{ dragend: (e) => { const ll = e.target.getLatLng(); setEndId("CUSTOM"); setCustomEnd({ lat: +ll.lat.toFixed(6), lng: +ll.lng.toFixed(6), name: "Custom End" }); } }}>
+                      <Popup><b>Landing (LZ)</b><br />{end.name}</Popup>
+                    </Marker>
+                  )}
+
+                  {optimized.waypoints.map((wp, idx) => {
+                    const kind = wp.source === "detour" ? "detour" : wp.locked ? "locked" : "ai";
+                    const pIdx = path.findIndex((x) => x.id === wp.id);
+                    return (
+                      <Marker
+                        key={wp.uid || `${wp.id}_${idx}`}
+                        position={[wp.lat, wp.lng]}
+                        icon={wpIcon(wp.label || String(idx + 1), kind)}
+                        draggable={!!wp.uid}
+                        eventHandlers={{
+                          click: () => setSelectedWpId(wp.id),
+                          dragend: (e) => {
+                            if (!wp.uid) return;
+                            const ll = e.target.getLatLng();
+                            updatePoint(wp.uid, { lat: +ll.lat.toFixed(6), lng: +ll.lng.toFixed(6) });
+                          },
+                        }}
+                      >
+                        <Popup>
+                          <div className="text-xs max-w-[230px]">
+                            <div className="font-bold">{wp.id} · {wp.action} ({wp.alt ?? planAlt} m)</div>
+                            <div className="mt-1 text-slate-600">{pIdx >= 0 ? explainWaypoint(wp, pIdx) : wp.why}</div>
+                          </div>
+                        </Popup>
+                      </Marker>
+                    );
+                  })}
+
+                  {terrain.strike?.lat != null && (
+                    <Marker position={[terrain.strike.lat, terrain.strike.lng]} icon={strikeIcon}>
+                      <Popup><b>Terrain Impact Risk</b><br />Raise cruise altitude or enable terrain bypass.</Popup>
+                    </Marker>
+                  )}
+
+                  {simPos && <Marker position={[simPos.lat, simPos.lng]} icon={droneIcon} />}
+                </MapContainer>
+
+                <div className="absolute top-3 left-3 z-[500] flex items-center gap-1.5 dma-noprint">
+                  <div className="flex rounded-lg bg-[#07101f]/90 border border-white/15 overflow-hidden text-[10px] font-bold">
+                    {Object.entries(MAP_LAYERS).map(([k, m]) => (
+                      <button key={k} onClick={() => setMapLayer(k)}
+                        className={`px-2.5 py-1 transition ${mapLayer === k ? "bg-sky-500/25 text-sky-200" : "text-slate-300 hover:text-white"}`}>{m.label}</button>
+                    ))}
+                  </div>
+                  <button onClick={fitMap} className="px-2.5 py-1 rounded-lg bg-[#07101f]/90 border border-white/15 text-[10px] font-bold text-slate-200 hover:text-white">⌖ Fit</button>
+                  {!showProfileChart && terrain.available && (
+                    <button onClick={() => setShowProfileChart(true)} className="px-2.5 py-1 rounded-lg bg-[#07101f]/90 border border-white/15 text-[10px] font-bold text-sky-300">⛰ Profile</button>
+                  )}
+                </div>
+              </>
+            ) : (
+              <Suspense fallback={<div className="h-full grid place-items-center text-[12px] text-slate-400">Loading 3D engine…</div>}>
+                <div className="absolute inset-0 flex">
+                  <div className="relative flex-1 min-w-0 h-full">
+                    <MissionTerrain3D
+                      path={path}
+                      allRoutes={suggested.routes}
+                      activeRouteId={routeProfile}
+                      analysis={terrain}
+                      simFrac={simFrac}
+                      playing={playing}
+                      crashed={crashed}
+                      altitudeM={planAlt}
+                      night={isNight}
+                      onMovePoint={(uid, ll) => updatePoint(uid, ll)}
+                      onMoveStart={(ll) => { setStartId("CUSTOM"); setCustomStart(ll); }}
+                      onMoveEnd={(ll) => { setEndId("CUSTOM"); setCustomEnd(ll); }}
+                      onAddPoint={(ll) => addPoint(ll)}
+                      onSelectRoute={applySuggestedRoute}
+                    />
+                  </div>
+                  {camFeedOpen && feedPos && (
+                    <DroneCamFeed
+                      pos={feedPos}
+                      heading={feedHeading}
+                      aglM={feedAgl}
+                      altM={simPos ? simPos.alt : 0}
+                      footprintM={footprintM(camInfo.cam, feedAgl)}
+                      gsdCm={gsdCmOf(camInfo.cam, feedAgl)}
+                      camName={camInfo.cam.name}
+                      camKey={camInfo.camKey}
+                      night={isNight}
+                      playing={playing}
+                      active={simActive}
+                      crashed={crashed}
+                      batteryDead={batteryDead}
+                      battPct={simBatteryPct}
+                      linkStatus={feedLink}
+                      groundKmh={energy.groundKmh}
+                      clockMs={missionWhen.getTime() + simElapsedMin * 6e4}
+                      path={path}
+                      nextId={simPos?.nextId ?? path[1]?.id ?? "—"}
+                      onClose={() => setCamFeedOpen(false)}
+                      onCamMode={setCamMode}
+                      onLightMode={setLightMode}
+                      onTogglePlay={toggleSim}
+                      onResetSim={resetSim}
+                      simSpeed={simSpeed}
+                      onSimSpeed={setSimSpeed}
+                    />
+                  )}
+                </div>
+              </Suspense>
+            )}
+
+            {/* ── LIVE IN-FLIGHT TELEMETRY HUD (Compass · Weather · Wind · Cloud Clearance · Altitude · Lat/Lng) ── */}
+            {!hudExpanded ? (
+              <button
+                onClick={() => setHudExpanded(true)}
+                className={`absolute top-3 ${hudRight} z-[500] glass rounded-full px-3 py-1.5 border border-sky-400/40 font-mono text-[10px] flex items-center gap-2 dma-noprint bg-[#06101f]/92`}
+              >
+                <span className="w-2 h-2 rounded-full" style={{ background: crashed ? "#ef4444" : simActive ? "#38bdf8" : readyColor }} />
+                <span>{String(flightHud.hdgDeg).padStart(3, "0")}° {flightHud.hdgCard}</span>
+                <span>·</span>
+                <span>{flightHud.aglM}m AGL</span>
+                <span>·</span>
+                <span>☁ {flightHud.cloudClearM > 0 ? `+${flightHud.cloudClearM}m` : "IN CLOUD"}</span>
+                <span>·</span>
+                <span>🔋 {Math.round(simBatteryPct)}%</span>
+                <span>▾</span>
+              </button>
+            ) : (
+              <div className={`absolute top-3 ${hudRight} z-[500] glass rounded-xl px-3 py-2.5 border ${simActive ? "border-sky-400/60 shadow-lg shadow-sky-500/15" : "border-sky-400/30"} font-mono text-[10px] w-[262px] bg-[#06101f]/92 backdrop-blur-md dma-noprint`}>
+                <div className="flex items-center justify-between pb-1.5 mb-2 border-b border-white/10">
+                  <div className="flex items-center gap-1.5">
+                    <span className={`w-2 h-2 rounded-full ${playing ? "animate-pulse" : ""}`} style={{ background: crashed ? "#ef4444" : simActive ? "#22c55e" : "#38bdf8" }} />
+                    <span className="text-sky-300 font-black tracking-wider">
+                      {crashed ? "IMPACT · HUD" : playing ? "IN-FLIGHT HUD" : simActive ? "PAUSED · HUD" : "STANDBY · HUD"}
+                    </span>
+                  </div>
+                  <button onClick={() => setHudExpanded(false)} className="text-slate-400 hover:text-white px-1" title="Minimize HUD">▴</button>
+                </div>
+
+                {/* Compass Dial + Altitude */}
+                <div className="flex items-center gap-2.5 pb-2 mb-2 border-b border-white/10">
+                  <div className="flex-shrink-0 relative" title={`Heading ${flightHud.hdgDeg}° · Wind from ${flightHud.windDir}° (${flightHud.windCard})`}>
+                    <svg width="56" height="56" viewBox="0 0 56 56">
+                      <circle cx="28" cy="28" r="25" fill="rgba(15,23,42,0.85)" stroke="rgba(56,189,248,0.45)" strokeWidth="1.2" />
+                      <g transform={`rotate(${-flightHud.hdgDeg} 28 28)`}>
+                        <text x="28" y="10" textAnchor="middle" fontSize="7.5" fontWeight="900" fill="#f87171">N</text>
+                        <text x="47" y="30.5" textAnchor="middle" fontSize="6.5" fill="#94a3b8">E</text>
+                        <text x="28" y="51" textAnchor="middle" fontSize="6.5" fill="#94a3b8">S</text>
+                        <text x="9" y="30.5" textAnchor="middle" fontSize="6.5" fill="#94a3b8">W</text>
+                        <g transform={`rotate(${flightHud.windDir} 28 28)`}>
+                          <polygon points="28,3 25.5,9 30.5,9" fill="#38bdf8" />
+                        </g>
+                      </g>
+                      <polygon points="28,15 24,33 28,29 32,33" fill="#22c55e" />
+                      <circle cx="28" cy="28" r="2" fill="#fff" />
+                    </svg>
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-0.5">
+                    <div className="flex items-baseline justify-between">
+                      <span className="text-slate-400 text-[9px]">COMPASS</span>
+                      <span className="text-white font-black text-[12px]">{String(flightHud.hdgDeg).padStart(3, "0")}° {flightHud.hdgCard}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">AGL</span>
+                      <span className="font-bold" style={{ color: flightHud.aglM < profMinClear ? "#f59e0b" : "#22c55e" }}>{flightHud.aglM} m</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">AMSL / Rel</span>
+                      <span className="text-white">{flightHud.amslM} / {flightHud.relM} m</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Ground</span>
+                      <span className="text-slate-300">{flightHud.gndM} m</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Weather & Wind */}
+                <div className="grid grid-cols-2 gap-1.5 pb-2 mb-2 border-b border-white/10">
+                  <div className="rounded-lg bg-white/[0.04] border border-white/5 p-1.5">
+                    <div className="text-[8.5px] uppercase text-sky-300 font-black">WEATHER</div>
+                    <div className="font-bold mt-0.5" style={{ color: STATUS_COLOR[flightHud.icing.level] }}>
+                      {flightHud.tempC.toFixed(1)}°C · {flightHud.icing.label}
+                    </div>
+                    <div className="text-[9px] text-slate-300">
+                      {flightHud.rain > 0 ? `🌧 ${flightHud.rain} mm/h` : "Dry"} · Vis {flightHud.vis} km
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white/[0.04] border border-white/5 p-1.5">
+                    <div className="text-[8.5px] uppercase text-sky-300 font-black">WIND ({flightHud.windCard})</div>
+                    <div className="font-bold mt-0.5" style={{ color: flightHud.gustKt > wLimit.kt ? "#ef4444" : "#e2e8f0" }}>
+                      {flightHud.windKt}/{flightHud.gustKt} kt
+                    </div>
+                    <div className="text-[9px] text-slate-300">
+                      {flightHud.headKt >= 0 ? "HW" : "TW"} {Math.abs(flightHud.headKt)} · XW {flightHud.crossKt} kt
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cloud Clearance */}
+                <div className="rounded-lg bg-white/[0.04] border border-white/5 p-1.5 mb-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[8.5px] uppercase text-sky-300 font-black">☁ CLOUD CLEARANCE</span>
+                    <span className="font-black text-[10px]" style={{ color: STATUS_COLOR[flightHud.cloudStatus] }}>
+                      {flightHud.cloudClearM > 0 ? `+${flightHud.cloudClearM} m BELOW` : `⚠ IN CLOUD (${flightHud.cloudClearM} m)`}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[9px] text-slate-400 mt-0.5">
+                    <span>Drone {flightHud.aglM} m AGL</span>
+                    <span>Cloud Base ~{flightHud.cloudBaseM} m</span>
+                  </div>
+                </div>
+
+                {/* Position (Lat/Lng + MGRS) */}
+                <div className="rounded-lg bg-white/[0.04] border border-white/5 p-1.5 mb-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[8.5px] uppercase text-sky-300 font-black">POSITION (LAT / LNG)</span>
+                    <span className="text-[9px] text-slate-400">Next: <b className="text-white">{simPos?.nextId || path[1]?.id || "—"}</b></span>
+                  </div>
+                  <div className="text-white font-bold text-[10.5px] mt-0.5">
+                    {flightHud.lat != null ? `${flightHud.lat.toFixed(5)}°N, ${flightHud.lng.toFixed(5)}°E` : "—"}
+                  </div>
+                  <div className="text-[9px] text-slate-400">MGRS {flightHud.mgrs}</div>
+                </div>
+
+                {/* Speed, Battery, Link & Detail */}
+                <div className="flex items-center justify-between text-[9.5px] pt-0.5 text-slate-300">
+                  <span>GS <b className="text-white">{Math.round(energy.groundKmh)}</b> km/h</span>
+                  <span style={{ color: simBatteryPct <= 15 ? "#ef4444" : simBatteryPct <= 25 ? "#f59e0b" : "#22c55e" }}>
+                    🔋 <b>{Math.round(simBatteryPct)}%</b>
+                  </span>
+                  <span style={{ color: feedLink === "blocked" ? "#ef4444" : feedLink === "marginal" ? "#f59e0b" : "#22c55e" }}>
+                    {feedLink.toUpperCase()}
+                  </span>
+                  <span>{gsdCmOf(camInfo.cam, feedAgl).toFixed(1)} cm</span>
                 </div>
               </div>
             )}
+
+            {/* ── SELECTED WAYPOINT 4-PART "WHY?" DRAWER ── */}
+            {selectedBrief && selectedWpIdx >= 0 && (
+              <div className="absolute bottom-16 left-3 z-[550] w-[390px] max-w-[calc(100%-24px)] bg-[#071121]/95 backdrop-blur-md border border-sky-400/40 rounded-xl shadow-2xl p-3.5 dma-noprint">
+                <div className="flex items-center justify-between mb-2">
+                  <div>
+                    <div className="text-[11px] font-black text-sky-300">
+                      WAYPOINT BRIEFING · {path[selectedWpIdx].id} ({wpType(path[selectedWpIdx]).name})
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono">
+                      {path[selectedWpIdx].lat.toFixed(5)}, {path[selectedWpIdx].lng.toFixed(5)} · {toMGRS(path[selectedWpIdx].lat, path[selectedWpIdx].lng, 4)}
+                    </div>
+                  </div>
+                  <button onClick={() => setSelectedWpId(null)} className="text-slate-400 hover:text-white text-sm px-1">✕</button>
+                </div>
+                <div className="space-y-2 max-h-[270px] overflow-y-auto pr-1">
+                  {selectedBrief.sections.map((sec) => (
+                    <div key={sec.key} className="p-2 rounded-lg bg-white/[0.03] border border-white/10">
+                      <div className="text-[10px] font-black uppercase tracking-wider text-sky-200 mb-1">{sec.title}</div>
+                      <ul className="space-y-1 text-[10.5px] text-slate-200 leading-relaxed">
+                        {sec.bullets.map((b, bi) => <li key={bi}>• {b}</li>)}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* ── SIMULATION PLAYBACK BAR (4×–60×) ── */}
+            <div
+              className="absolute bottom-3 z-[500] -translate-x-1/2 bg-[#06101f]/92 backdrop-blur-md border border-sky-400/30 rounded-full px-3 py-1.5 flex items-center gap-2.5 shadow-xl dma-noprint"
+              style={{ left: view === "3d" && camFeedOpen ? "calc(50% - 160px)" : "50%" }}
+            >
+              <button onClick={toggleSim}
+                className="px-3 py-1 rounded-full bg-sky-500/25 border border-sky-400/60 text-sky-100 text-[11px] font-black hover:bg-sky-500/35 transition">
+                {playing ? "⏸ Pause" : crashed ? "↻ Retry" : simFrac > 0 ? "▶ Resume" : "▶ Fly"}
+              </button>
+              <button onClick={resetSim} className="text-[11px] text-slate-300 hover:text-white px-1" title="Reset simulation">⏮</button>
+              <input
+                type="range" min="0" max="1" step="0.002" value={simFrac}
+                onChange={(e) => { setPlaying(false); setSimFrac(Number(e.target.value)); }}
+                className="w-32 md:w-44 accent-sky-400"
+              />
+              <span className="text-[10px] font-mono text-slate-300 w-16 text-right">{fmtMin(simElapsedMin)}</span>
+              <div className="flex items-center gap-0.5 border-l border-white/10 pl-2">
+                {SIM_SPEEDS.map((sp) => (
+                  <button key={sp} onClick={() => setSimSpeed(sp)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold transition ${simSpeed === sp ? "bg-sky-500/30 text-sky-200 border border-sky-400/60" : "text-slate-400 hover:text-white"}`}>
+                    {sp}×
+                  </button>
+                ))}
+              </div>
+              {(crashed || batteryDead) && (
+                <span className="text-[10px] font-black text-red-400 pl-1">
+                  {crashed ? "⚠ TERRAIN IMPACT" : "⚠ BATTERY EMPTY"}
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Bottom tabbed panel */}
-          <div className="glass rounded-xl flex-shrink-0 h-[250px] flex flex-col min-h-0">
-            <div className="flex items-center gap-1 px-3 pt-2 border-b border-white/5 flex-shrink-0 dma-noprint">
-              {[["analysis", "◈ Analysis"], ["terrain", `⛰ Terrain${terrain.strike ? " ⚠" : ""}`], ["waypoints", `⌖ Flight Plan (${path.length})`], ["timeline", "☁ 24h Weather"], ["brief", "▤ Brief & Export"]].map(([id, label]) => (
-                <button key={id} onClick={() => setTab(id)}
-                  className={`text-[11px] font-bold px-3 py-1.5 rounded-t-lg border-b-2 transition ${tab === id ? "text-accent border-accent bg-accent/5" : "text-slate-400 border-transparent hover:text-white"}`}>{label}</button>
-              ))}
-            </div>
-
-            <div className="flex-1 min-h-0 overflow-y-auto dma-scroll p-3">
-              {tab === "analysis" && (
-                <div className="space-y-3">
-                  <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                    <Summary label="Waypoints" value={waypoints.length || "—"} color="#22c55e" sub={`${detours.length} AI detours`} />
-                    <Summary label="Route Risk" value={`${routeRisk}/100`} color={routeRiskColor} sub="zones · energy · weather" />
-                    <Summary label="Weather" value={`${wRisk.score}`} color={ratingColor} sub={wRisk.rating} />
-                    <Summary label="Distance" value={fmtKm(distanceM)} color="#22c55e" sub={plan.savedM > 50 ? `AI saved ${fmtKm(plan.savedM)}` : `${path.length} points`} />
-                    <Summary label="Flight Time" value={fmtMin(energy.requiredMin)} color={toneColor(energy.status)} sub={`of ${fmtMin(energy.availableMin)} available`} />
-                  </div>
-                  <div className="grid md:grid-cols-2 gap-3">
-                    <div className="bg-panelLight/60 rounded-lg p-3 border border-white/5">
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="text-[10px] font-black text-accent uppercase tracking-wider">🔋 Energy Budget</div>
-                        <Pill color={toneColor(energy.status)}>{energy.status === "good" ? "SUFFICIENT" : energy.status === "warn" ? "TIGHT" : "INSUFFICIENT"}</Pill>
-                      </div>
-                      <div className="h-3 rounded bg-white/5 overflow-hidden flex mb-2 border border-white/5">
-                        <div title="Transit" style={{ width: `${(energy.transitMin / energy.availableMin) * 100}%`, background: "#22c55e" }} />
-                        <div title="Climb/descent" style={{ width: `${(energy.climbMin / energy.availableMin) * 100}%`, background: "#38bdf8" }} />
-                        <div title="Tasks" style={{ width: `${(energy.taskMin / energy.availableMin) * 100}%`, background: "#a855f7" }} />
-                        <div className="ml-auto" title="Reserve" style={{ width: "20%", background: "repeating-linear-gradient(45deg,#ef444455 0 4px,transparent 4px 8px)" }} />
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-4 text-[10px] font-mono">
-                        <HudRow k="● Transit" v={`${fmtMin(energy.transitMin)} min`} c="#22c55e" />
-                        <HudRow k="● Climb/desc" v={`${fmtMin(energy.climbMin)} min`} c="#38bdf8" />
-                        <HudRow k="● Tasks" v={`${fmtMin(energy.taskMin)} min`} c="#a855f7" />
-                        <HudRow k="▨ Reserve 20%" v={`${fmtMin(energy.reserveMin)} min`} c="#ef4444" />
-                        <HudRow k="Margin" v={`${energy.marginMin >= 0 ? "+" : "−"}${fmtMin(Math.abs(energy.marginMin))} min`} c={toneColor(energy.status)} />
-                        <HudRow k="Usage" v={`${Math.round(energy.usage * 100)}%`} />
-                      </div>
-                    </div>
-                    <div className="bg-panelLight/60 rounded-lg p-3 border border-white/5">
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="text-[10px] font-black text-accent uppercase tracking-wider">⛔ Geofence / Airspace</div>
-                        <Pill color={geoBad.length ? "#ef4444" : geoWarn.length ? "#f59e0b" : "#22c55e"}>{geoBad.length ? `${geoBad.length} CONFLICT` : geoWarn.length ? `${geoWarn.length} CAUTION` : "CLEAR"}</Pill>
-                      </div>
-                      {geoHits.length === 0 && <div className="text-[11px] text-good">✓ Route keeps &gt;{NEAR_BUFFER_M / 1000} km clear of all {CRITICAL_AREAS.length} critical areas.</div>}
-                      <div className="space-y-1">
-                        {geoHits.slice(0, 6).map((h) => (
-                          <div key={h.area.id} className="text-[10px] flex items-start gap-1.5">
-                            <span style={{ color: STATUS_COLOR[h.severity] }}>{h.severity === "near" ? "◌" : "✕"}</span>
-                            <span className="text-slate-300 flex-1">{h.area.name} <span className="text-slate-500">({h.area.kind})</span></span>
-                            <span className="font-mono" style={{ color: STATUS_COLOR[h.severity] }}>{h.severity === "near" ? `clear ${fmtKm(h.clearanceM)}` : `${fmtKm(h.penetrationM)} inside`}</span>
-                          </div>
-                        ))}
-                      </div>
-                      {geoBad.length > 0 && <div className="text-[10px] text-slate-500 mt-2">{autoReplan ? "Move the start/end or pinned point out of the zone." : "Turn on AI auto re-plan to route around zones."}</div>}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {tab === "waypoints" && (
-                path.length < 2 ? (
-                  <Empty text="Set start & end, then AI-generate or add waypoints." action={canPlan ? aiGenerate : null} actionLabel="◈ AI Generate" />
-                ) : (
-                  <table className="w-full text-[10px] font-mono">
-                    <thead className="text-slate-500 uppercase text-left sticky top-0 bg-panelLight">
-                      <tr><th className="py-1 pr-2">#</th><th>ID</th><th>Src</th><th>Lat</th><th>Lng</th><th>Alt</th><th>Action</th><th className="text-right">Leg</th><th className="text-right">Cum.</th><th className="text-right">ETA</th></tr>
-                    </thead>
-                    <tbody>
-                      {path.map((p, i) => {
-                        const active = simPos && simPos.leg === i;
-                        const src = p.id === "START" || p.id === "END" ? "—" : p.source === "detour" ? "AI-AV" : p.locked ? "USER" : "AI";
-                        return (
-                          <tr key={`${p.id}-${i}`} className={`border-t border-white/5 ${active ? "bg-sky-500/10 text-sky-300" : "text-slate-300"}`}>
-                            <td className="py-1 pr-2 text-slate-500">{i}</td>
-                            <td className="text-white">{p.id}</td>
-                            <td style={{ color: src === "AI-AV" ? "#f59e0b" : src === "USER" ? "#22c55e" : "#94a3b8" }}>{src}</td>
-                            <td>{p.lat.toFixed(5)}</td><td>{p.lng.toFixed(5)}</td><td>{p.alt} m</td>
-                            <td className="font-sans">{p.action}</td>
-                            <td className="text-right">{fmtKm(legs[i].legM)}</td>
-                            <td className="text-right">{fmtKm(legs[i].cumM)}</td>
-                            <td className="text-right">{fmtMin((legs[i].cumM / 1000 / energy.groundKmh) * 60)}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                )
-              )}
-
-              {tab === "terrain" && (
-                !terrain.available ? (
-                  <Empty text={terrainInfo.ready ? "No heightmap found — add jammu_heightmap.json to /public (or set VITE_HEIGHTMAP_URL)." : "Loading terrain data…"} />
-                ) : path.length < 2 ? (
-                  <Empty text="Set start & end to see the terrain profile." />
-                ) : (
-                  <div className="grid md:grid-cols-4 gap-3 h-full">
-                    <div className="md:col-span-3 h-[180px] bg-black/25 rounded-lg border border-white/5 p-1">
-                      <TerrainProfile analysis={terrain} simD={simFrac * distanceM} crashed={crashed} />
-                    </div>
-                    <div className="space-y-1.5 text-[10px]">
-                      <div className="flex items-center justify-between">
-                        <span className="text-slate-500 uppercase">Status</span>
-                        <Pill color={terrain.strike ? "#ef4444" : terrainLow ? "#f59e0b" : "#22c55e"}>{terrain.strike ? "IMPACT" : terrainLow ? "LOW CLEARANCE" : "CLEAR"}</Pill>
-                      </div>
-                      <div className="font-mono">
-                        <HudRow k="Launch elev" v={`${Math.round(terrain.launchElev)} m`} />
-                        <HudRow k="Highest ground" v={terrain.maxGround != null ? `${Math.round(terrain.maxGround)} m` : "—"} />
-                        <HudRow k="Min clearance" v={terrain.minClear != null ? `${Math.round(terrain.minClear)} m` : "—"} c={terrain.strike ? "#ef4444" : terrainLow ? "#f59e0b" : "#22c55e"} />
-                        {terrain.cruisePlaneAMSL != null && <HudRow k="Cruise AMSL" v={`${Math.round(terrain.cruisePlaneAMSL)} m`} />}
-                      </div>
-                      <div>
-                        <div className="text-slate-500 mb-0.5">Altitude reference</div>
-                        <select value={altRef} onChange={(e) => { setAltRef(e.target.value); resetSim(); }} className="w-full bg-panelLight rounded-md px-1.5 py-1 border border-white/10 text-white">
-                          <option value="takeoff">Above take-off (DJI default)</option>
-                          <option value="terrain">Terrain-follow (AGL)</option>
-                        </select>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-slate-500 whitespace-nowrap">Min clearance (m)</span>
-                        <NumIn value={minClearM} min={0} max={1000} onChange={(v) => setMinClearM(Math.round(v))} ariaLabel="Minimum terrain clearance" />
-                      </div>
-                      {altRef === "takeoff" && (terrain.strike || terrainLow) && (
-                        <ActionBtn primary onClick={applyTerrainFix}>⛰ Auto-raise to {Math.min(terrain.fix.maxNeeded, drone.maxAlt)} m</ActionBtn>
-                      )}
-                      <ActionBtn onClick={() => setView("3d")}>▶ Watch in 3D</ActionBtn>
-                    </div>
-                  </div>
-                )
-              )}
-
-              {tab === "timeline" && <WeatherTimeline hours={hours} selectedHour={missionWhen.getHours()} onPick={pickHour} best={bestWindow} />}
-
-              {tab === "brief" && (
-                <div className="grid md:grid-cols-3 gap-3 h-full">
-                  <pre className="md:col-span-2 text-[10px] text-slate-300 bg-black/30 rounded-lg p-3 border border-white/5 whitespace-pre-wrap font-mono overflow-y-auto dma-scroll max-h-[180px]">{brief}</pre>
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <ActionBtn onClick={copyBrief}>⧉ Copy brief</ActionBtn>
-                      <ActionBtn onClick={() => window.print()}>⎙ Print</ActionBtn>
-                      <ActionBtn onClick={() => download(`${missionId}.json`, JSON.stringify(snapshot(), null, 2), "application/json")}>⬇ Mission JSON</ActionBtn>
-                      <ActionBtn disabled={path.length < 2} onClick={() => download(`${missionId}.geojson`, toGeoJSON(missionId, path), "application/geo+json")}>⬇ GeoJSON</ActionBtn>
-                      <ActionBtn disabled={path.length < 2} onClick={() => download(`${missionId}.kml`, toKML(missionId, path), "application/vnd.google-earth.kml+xml")}>⬇ KML</ActionBtn>
-                      <ActionBtn onClick={() => fileRef.current?.click()}>⬆ Import</ActionBtn>
-                    </div>
-                    <input ref={fileRef} type="file" accept=".json,application/json" className="hidden" onChange={importFile} />
-                    <ActionBtn primary onClick={saveMission}>💾 Save mission  [S]</ActionBtn>
-                    <div className="text-[9px] uppercase text-slate-500 tracking-wider pt-1">Saved missions</div>
-                    <div className="space-y-1 max-h-[70px] overflow-y-auto dma-scroll">
-                      {saved.length === 0 && <div className="text-[10px] text-slate-600">None yet</div>}
-                      {saved.map((s) => (
-                        <div key={s.missionId} className="flex items-center gap-1 text-[10px]">
-                          <button onClick={() => { try { restore(s); notify(`Loaded ${s.missionId}`); } catch (err) { notify(err.message, "bad"); } }} className="flex-1 text-left font-mono text-slate-300 hover:text-accent truncate">
-                            <span style={{ color: READY_COLOR[s.readiness?.status] || "#94a3b8" }}>●</span> {s.missionId}
-                          </button>
-                          <button onClick={() => persist(saved.filter((x) => x.missionId !== s.missionId))} className="text-slate-600 hover:text-bad px-1" aria-label="Delete">✕</button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-            <div className="px-3 py-1 text-[9px] text-slate-600 border-t border-white/5 font-mono flex-shrink-0 dma-noprint">
-              Shortcuts: G AI plan · W add-on-map · Space play/pause · R reset sim · S save · Esc cancel
-            </div>
-          </div>
-        </section>
+          {renderElevationProfile()}
+        </main>
       </div>
 
-      {djiModal && <DroneDataModal drone={djiModal} weather={weather} onClose={() => setDjiModal(null)} />}
+      {/* ── MODALS ── */}
+      {renderCompareModal()}
 
-      {toast && (
-        <div className="fixed bottom-6 right-6 z-[1100] glass rounded-lg px-4 py-2.5 border text-[12px] font-bold shadow-2xl" style={{ borderColor: `${toneColor(toast.tone)}70`, color: toneColor(toast.tone) }}>
-          {toast.text}
+      {routesModalOpen && (
+        <div className="fixed inset-0 z-[1200] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setRoutesModalOpen(false)}>
+          <div className="w-full max-w-[1160px] max-h-[88vh] bg-[#070f1c] border border-emerald-400/30 rounded-2xl shadow-2xl flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[13px] font-black text-emerald-300 tracking-wide">3 SUGGESTED ROUTES · PATH, ALTITUDE &amp; WEATHER REASONS</div>
+                <div className="text-[11px] text-slate-300 mt-0.5">{suggested.recommendWhy}</div>
+              </div>
+              <button onClick={() => setRoutesModalOpen(false)} className="px-2.5 py-1 rounded-lg border border-white/10 text-slate-300 hover:text-white text-xs">✕ Close</button>
+            </div>
+
+            <div className="p-4 grid md:grid-cols-3 gap-3 overflow-y-auto">
+              {suggested.routes.map((r) => {
+                const isRec = r.id === suggested.recommendedId;
+                const isActive = r.id === routeProfile;
+                const vc = READY_COLOR[r.verdict] || "#22c55e";
+                return (
+                  <div key={r.id} className={`rounded-xl border p-3.5 flex flex-col gap-2.5 bg-[#0a1527] ${isRec ? "border-emerald-400/60 shadow-lg shadow-emerald-500/10" : "border-white/10"}`}>
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-xs font-black" style={{ color: r.color }}>{r.icon} {r.label}</span>
+                          {isRec && <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 border border-emerald-400/50 font-black">RECOMMENDED</span>}
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-0.5">{r.tagline}</div>
+                      </div>
+                      <span className="text-[10px] font-black px-2 py-0.5 rounded flex-shrink-0" style={{ background: `${vc}22`, color: vc, border: `1px solid ${vc}55` }}>
+                        {r.verdict} · {r.risk}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <MiniStat k="Distance" v={fmtKm(r.distanceM)} />
+                      <MiniStat k="Time" v={fmtMin(r.flightMin)} />
+                      <MiniStat k="Finish Batt" v={`${Math.round(r.battRemainPct)}%`} c={r.battRemainPct < 10 ? "#ef4444" : r.battRemainPct < BINGO_PCT ? "#f59e0b" : "#22c55e"} />
+                      <MiniStat k="Alt Range" v={r.minWpAlt === r.maxWpAlt ? `${r.cruiseAlt} m` : `${r.minWpAlt}–${r.maxWpAlt} m`} />
+                      <MiniStat k="Detail" v={`${r.gsdCm.toFixed(1)} cm/px`} />
+                      <MiniStat k="Radio LOS" v={r.worstLos.toUpperCase()} c={r.worstLos === "blocked" ? "#ef4444" : r.worstLos === "marginal" ? "#f59e0b" : "#22c55e"} />
+                    </div>
+
+                    <div className="space-y-1.5 text-[10.5px] leading-relaxed text-slate-200 flex-1">
+                      <div className="p-2 rounded-lg bg-white/[0.03] border border-white/5">
+                        <div className="text-[9px] font-black uppercase text-sky-300 mb-0.5">Path Reason (Straight vs Diverted)</div>
+                        {r.reasons.path}
+                      </div>
+                      <div className="p-2 rounded-lg bg-white/[0.03] border border-white/5">
+                        <div className="text-[9px] font-black uppercase text-amber-300 mb-0.5">Altitude Reason (Why Up / Down)</div>
+                        {r.reasons.altitude}
+                      </div>
+                      <div className="p-2 rounded-lg bg-white/[0.03] border border-white/5">
+                        <div className="text-[9px] font-black uppercase text-cyan-300 mb-0.5">Wind · Rain · Snow/Icing · LOS</div>
+                        {r.reasons.weather}
+                      </div>
+                      <div className="text-[10px] text-slate-400">{r.reasons.tradeOff}</div>
+                    </div>
+
+                    <button
+                      onClick={() => applySuggestedRoute(r)}
+                      className="w-full py-2 rounded-lg text-[11px] font-black border transition"
+                      style={{
+                        background: isActive ? `${r.color}30` : `${r.color}18`,
+                        borderColor: `${r.color}88`,
+                        color: "#fff",
+                      }}
+                    >
+                      {isActive ? "✓ Active — Re-apply Route" : `Select ${r.shortLabel} Route`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
+
+      {briefOpen && (
+        <div className="fixed inset-0 z-[1200] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setBriefOpen(false)}>
+          <div className="w-full max-w-[920px] max-h-[86vh] bg-[#070f1c] border border-sky-400/30 rounded-2xl flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+            <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-sm font-black text-sky-300">MISSION BRIEFING &amp; NAVIGATION LOG</div>
+                <div className="text-[11px] text-slate-400">{missionType?.name} · {drone?.name} ({PLATFORM_CLASSES[platformClass]?.short}) · {EW_MODES[ewMode]?.short} · Verdict: <b style={{ color: readyColor }}>{readiness.verdict}</b></div>
+              </div>
+              <div className="flex items-center gap-1.5 dma-noprint">
+                <button onClick={exportJSON} className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-bold hover:border-sky-400/50">JSON</button>
+                <button onClick={exportCSV} className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-bold hover:border-sky-400/50">CSV</button>
+                <button onClick={exportKML} className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-bold hover:border-sky-400/50">KML</button>
+                <button onClick={() => window.print()} className="px-2.5 py-1 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 text-[11px] font-bold">🖨 Print</button>
+                <button onClick={() => setBriefOpen(false)} className="px-2 py-1 text-slate-400 hover:text-white">✕</button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto p-5 space-y-4 text-[11px]">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+                <MiniStat k="Distance" v={fmtKm(distanceM)} />
+                <MiniStat k="Flight Time" v={fmtMin(energy.flightMin)} />
+                <MiniStat k="Battery Finish" v={`${Math.round(energy.battRemainPct)}% (Bingo ${BINGO_PCT}%)`} c={energy.battRemainPct < BINGO_PCT ? "#f59e0b" : "#22c55e"} />
+                <MiniStat k="Corridor / Link" v={`±${CORRIDOR_M} m · ${LINK_FREQ_GHZ} GHz`} />
+              </div>
+              <div className="space-y-2">
+                {path.map((p, i) => (
+                  <div key={`${p.id}_${i}`} className="p-3 rounded-lg bg-white/[0.03] border border-white/10">
+                    <div className="flex items-center justify-between font-mono text-[10px] text-sky-300 mb-1">
+                      <span className="font-black">{i + 1}. {p.id} ({wpType(p).code}) — {p.action}</span>
+                      <span>{p.lat.toFixed(5)}, {p.lng.toFixed(5)} · {toMGRS(p.lat, p.lng, 4)}</span>
+                    </div>
+                    <pre className="whitespace-pre-wrap font-sans text-[10.5px] text-slate-200 leading-relaxed">{waypointBriefText(p, i)}</pre>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {savedOpen && (
+        <div className="fixed inset-0 z-[1200] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setSavedOpen(false)}>
+          <div className="w-full max-w-[480px] bg-[#070f1c] border border-sky-400/30 rounded-2xl p-4 space-y-3" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-black text-sky-300">SAVED MISSIONS</div>
+              <button onClick={() => setSavedOpen(false)} className="text-slate-400 hover:text-white">✕</button>
+            </div>
+            <div className="flex gap-2">
+              <input value={saveName} onChange={(e) => setSaveName(e.target.value)} placeholder="Mission name (optional)"
+                className="flex-1 bg-[#0c172a] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-white" />
+              <button onClick={saveCurrentMission} className="px-3 py-1.5 rounded-lg bg-sky-500/25 border border-sky-400/60 text-sky-200 text-xs font-bold">Save</button>
+            </div>
+            <div className="space-y-1.5 max-h-[280px] overflow-y-auto">
+              {savedMissions.map((m) => (
+                <div key={m.id} className="p-2.5 rounded-lg bg-white/[0.03] border border-white/10 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white truncate">{m.name}</div>
+                    <div className="text-[10px] text-slate-400">{new Date(m.savedAt).toLocaleString()} · {m.userPoints?.length || 0} WPs</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button onClick={() => restoreMission(m)} className="px-2 py-1 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold">Load</button>
+                    <button onClick={() => {
+                      const next = savedMissions.filter((x) => x.id !== m.id);
+                      setSavedMissions(next);
+                      try { localStorage.setItem(SAVE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+                    }} className="px-2 py-1 rounded border border-white/10 text-slate-400 hover:text-red-400 text-[10px]">✕</button>
+                  </div>
+                </div>
+              ))}
+              {!savedMissions.length && <div className="text-xs text-slate-500 text-center py-6">No saved missions yet.</div>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-16 right-4 z-[1300] px-3 py-2 rounded-lg bg-[#081529] border text-xs font-bold shadow-xl dma-noprint"
+          style={{ borderColor: STATUS_COLOR[toast.tone] || "#38bdf8", color: STATUS_COLOR[toast.tone] || "#38bdf8" }}>
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Small UI building blocks ── */
+function Section({ title, children }) {
+  return (
+    <div className="rounded-xl bg-[#081224] border border-white/10 p-3">
+      <div className="text-[10px] font-black uppercase tracking-widest text-sky-300 mb-2">{title}</div>
+      {children}
+    </div>
+  );
+}
+function Lbl({ children }) {
+  return <div className="text-[9px] uppercase tracking-wider text-slate-400 font-bold mb-0.5">{children}</div>;
+}
+function MiniStat({ k, v, c }) {
+  return (
+    <div className="rounded-lg bg-white/[0.04] border border-white/10 px-2 py-1.5">
+      <div className="text-[9px] uppercase text-slate-400">{k}</div>
+      <div className="text-[11px] font-bold font-mono truncate" style={{ color: c || "#fff" }}>{v}</div>
     </div>
   );
 }

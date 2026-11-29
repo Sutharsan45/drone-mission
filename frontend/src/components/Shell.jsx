@@ -8,7 +8,7 @@ const links = [
   { to: "/risk", label: "Risk", icon: "☂" },
   { to: "/records", label: "Records", icon: "▤" },
   { to: "/trace", label: "Trace", icon: "⌗" },
-  { to: "/planner", label: "Mission Planner", icon: "◈" },
+  { to: "/mission-planner", label: "Mission Planner", icon: "◈" },
 ];
 
 export default function Shell({ children }) {
